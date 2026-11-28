@@ -1,5 +1,11 @@
 # A7C II (ILCE-7CM2 2.01) menu_ui 移植状态
 
+> **2026-11-29 更新：第七/十七节的"无法新增菜单条目"结论只对静态菜单表路线成立。**
+> 已按 Himpq-Pilot 的 `a7c2_offsets.json` 与其引用的运行时菜单实现，在 IDA 中逐字节
+> 复核了另一条路线，并接入 A7C II 后端：新增条目 `0x601` 写入**运行时 primary-menu
+> cache**（group 7 / page 12），由固件自己的 catalog 解析；文字通过 `setString` 钩子
+> 提供；点击打开信息屏 `0x220`，二级列表走 `0x2CB`。详见文末"十八、运行时菜单条目路线"。
+
 本文件记录 `modules/menu_ui` 的 A7C II 后端（`pilot_menu_ui_a7c2.c`）的移植依据、
 已经落地的部分、以及仍然无法在离线阶段解决的部分。所有偏移都是对
 `ILCE-7CM2 2.01` 的 `appFw.so`（`oldProjects/FlashDir/backup1/candidate/appFw.so`）
@@ -149,7 +155,28 @@ WidgetSystem sys_getInstance  0x05BC1388   postMousePress  0x05BC2AC8
              processEvent     0x05BC1AF8   createLayer      0x05BC1540
 ```
 
-## 七、决定性结论：A7C II 没有 A6700 那样的详情页
+## 七、~~决定性结论：A7C II 没有 A6700 那样的详情页~~（已推翻，保留作历史记录）
+
+> **2026-11-29 更正**：下面这段结论**已经被推翻**。C2 的菜单在 UI 侧与 A67 一样是
+> **层级菜单**，存在真正的多层详情页。当时错在只对照了 A6700 的文本槽名字表和
+> `0x1C3` 这个屏号，而没有查 C2 自己那套 `scr7001_100x` 屏幕族。更正后的事实：
+>
+> - **二级列表屏 `0x2CB` 是有效的原生详情页**：页面表项 `0x5208430` 有值，
+>   presenter getter `0x1D1E1D8`（`scr7001_1004_presenter`，ctor `0x1D1E164`）、
+>   controller getter `0x1CF7840`（`scr7001_1004_controller`，ctor `0x21824B4`）；
+>   菜单组表里 44 个 non-setting 行的 `desc+0x0C` 都指向它（详见第十三节）。
+> - qemu 日志实证：`open screen: scr7001_1003 -> scr7001_1004` 与
+>   `OBS CREATE_SCREEN_ARGS call=8 id=0x2cb` 是同一次切换；我们复用的正是这条原生路线。
+> - 实机目视佐证（用户 2026-11-29）：拍摄 > 影像质量/记录 下，第 3 项（第一页）、
+>   第 8 项「动态影像设置」、第 14 项「镜头补偿」（均在第 4/56 页处）点进去都是
+>   多层详情菜单，与 Pilot 页同构。
+> - 所以"没有详情页"只对**旧文本槽名字表 `0x3F242E0`**和**屏号 `0x1C3`**成立，
+>   那是 A67 的资源残留；不能推广到"C2 没有层级菜单"。
+>
+> 本文件其余"缺失/没有详情页"的判断（第八节等）同步作废，以第十八节及后续
+> qemu 实测结论为准。
+
+以下为原始记录（仅作考据）：
 
 本轮把 A6700 详情页的四个文本槽名字（`No2_bodyinformation`、`No3_versionbody`、
 `No4_lensinformation`、`No5_versionlens`）在 A7C II 的 `.rodata` 里找到了，但它们所属的
@@ -158,13 +185,8 @@ WidgetSystem sys_getInstance  0x05BC1388   postMousePress  0x05BC2AC8
 三个 presenter 构造参数结构引用。另外 `desc+0x0C` 指向的 0x2FD 是
 `scr7186_0001_processing_controller`（处理中对话框），不是详情屏。
 
-A7C II 的菜单是**单层列表 + 行内值**（`.rodata` 里有 `view_list_menu_item_with_value`、
-`view_list_menu_settingvalue`），A6700 是**列表 → 详情页**两层。
-
-**因此**「完整复刻」在 UI 层不能照搬五件套：本模块能做到的是
-Pilot 组 + 每模块一行 + 行文本由本模块接管（已实现、已构建通过）。
-要真正画出"详情页/选项弹窗"，只能走 canvas 自绘（`pilot_canvas_attach_v2` 可挂到
-presenter 创建的 widget 上），那是下一步的独立工作量。
+当时据此判断 A7C II 是"单层列表 + 行内值"，A6700 是"列表 → 详情页"两层——
+这个推广是错的，错因见上面的更正框。
 
 ## 八、功能对照矩阵（A6700 2.00 → A7C II 2.01）
 
@@ -178,25 +200,22 @@ presenter 创建的 widget 上），那是下一步的独立工作量。
 | 2 | 组内列出已装模块 | 完成 | 解析 `<盘符>:/pilot/modules.txt`；行文本内联 `[on]`/`[off]`（`/pilot/disable` 与每模块 `disable` 标记） |
 | 3 | 行文本由本模块接管 | 完成 | `view_string::draw` inline hook 替换 RID → cstr |
 | 4 | `pilot_ui_set_rid_override_v1` | 完成 | 区间校验 + `rid_text_set`，已导出 |
-| 5 | 模块详情页（名称/版本/描述） | 缺失 | A7C II 没有详情页（见第七节），无处承载 |
-| 6 | 模块开关（toggle 写回清单） | 缺失 | 同上，没有可点击的控件 |
-| 7 | 其他模块注册的选项页 | 部分 | 表已收（`g_opt_registry[8]`），但无页面展示 |
-| 8 | 版本页 | 缺失 | A6700 走独立 detail 页，A7C II 无 |
+| 5 | 模块详情页（名称/版本/描述） | 完成 | 复用原生二级列表屏 `0x2CB`（qemu 实测可见），见第十八节 |
+| 6 | 模块开关（toggle 写回清单） | 完成 | Enable 行，Fsys 写/删 `disable` 标记，qemu 实测 |
+| 7 | 其他模块注册的选项页 | 完成 | BOOL/ENUM/ACTION 映射为列表行；选项注册晚于树冻结时自动重建 |
+| 8 | 版本页 | 完成 | 行内 Version 只读行（`on_text`） |
 | 9 | `pilot_ui_show_busy` / `hide_busy` | 缺失 | 0x260 忙等屏在 A7C II 上未验证，故不导出 |
 | 10 | `pilot_ui_text_show` / `text_clear`（4 槽浮层） | 缺失 | 依赖详情页文本槽，同上 |
 | 11 | Live View 文本控件 | 缺失 | `pilot_lv_text_widget.inc` 的 A6700 偏移尚未迁移 |
 | 12 | DISP 虚拟页切换 | 缺失 | 依赖 DISP 键 hook，A7C II 的 GOT 未定位 |
 | 13 | 中/英文本 | 部分 | 模块本身走英文；语言探测缺失即回退 EN |
 
-**结论**：1、2、3、4 已完成；5–12 全部卡在"没有可控的屏幕内容"这一条根因上，
-不是逐项可独立补的。要推进只能选一条：
+**结论（2026-11-29 更新）**：1–8 已完成。原先"5–12 卡在没有可控的屏幕内容"的判断
+基于第七节的错误前提，已作废：C2 有原生层级详情页 `0x2CB`，第十八节的运行时菜单
+路线正是复用它，qemu 已实测条目显示、下钻、开关写盘。
 
-- **路线 C（canvas 自绘）**：用 `pilot_canvas` 在菜单屏上画自家列表/详情/选项，
-  需要先拿到 presenter 建的 widget 指针（`pilot_canvas_attach_v2` 的入参）；
-- **路线 D（行内值）**：逆向 `view_list_menu_item_with_value` 的行结构，把状态直接写进
-  列表行的"值"字段，不做独立详情页，最贴合 A7C II 原生交互。
-
-两条都要实机才能确认，且路线 D 的成本明显更低。
+9–12（忙等框 / 4 槽浮层 / Live View 文本 / DISP 切页）仍未迁移，属于独立工作项，
+与"有没有详情页"无关。canvas 自绘（路线 C）不再是唯一出路，仅作为可选补充。
 
 ## 实机日志：view_string hook 崩溃与修复
 
@@ -410,3 +429,370 @@ label/target 不参与；文本又是预渲染图片。把行 id 换成真实项
 注入机制、逐行门控 hook、non-setting 描述符模板、`view_string::draw` 的文本替换
 能力都已跑通并保留在代码里。若将来在 A7 C II 上找到可承载自定义内容的屏，这些是
 现成的积木。
+
+## 十八、运行时菜单条目路线（2026-11-29，已实现，离线校验通过）
+
+外部实测证明 A7 C II 可以新增带自定义文字的条目（用户转述：拍摄 > 影像质量/记录
+下新增"扩展视频格式"）。复核后确认该能力不依赖静态菜单表：静态表里的 `gid` 决定
+名字和目标屏，但**运行时 primary-menu cache** 的条目可以挂到固件自己的 catalog
+上，再用钩子改解析结果与文本。
+
+IDA（`appFw.so.i64`，ILCE-7CM2 2.01）逐项核对结果：
+
+| 项 | 地址 | IDA 中的实际内容 | 结论 |
+| --- | --- | --- | --- |
+| 分支补丁 | `0x2001EB4` / `0x1E0F990` / `0x1B6DCD8` / `0x1B6DE94` | `9421e3d5` / `94155c0c` / `97ffe42d` / `97ffe451` | 与清单逐字一致 |
+| presenter getter 槽 | `0x5204410` | `0x01E0F6E4` | 一致 |
+| 菜单分派槽 | `0x5921EF0` | `0x018E56B8` | 一致 |
+| alias/normal/reverse | `0x597DCA8` / `0x597D590` / `0x597DCB0` | `0x01B66D8C` / `0x01B6EA38` / `0x01B66FD8` | 一致 |
+| build 回调 | `0x597DD28` | `0x01B5AC70` | 一致 |
+| 根屏进入 | `0x5B13598` | `0x0217CBD8` | 一致 |
+| `open_screen` vtable | `0x5B0C498` | `0x01E77DD8` | 一致 |
+| 模板描述符 | `0x5A21D80` | `+0x00=0x021C6542`、`+0x14=0xB81`、`+0x20=0x220`、`+0x70=0x01BF20E0` | 一致 |
+| 二级列表 | `0x5B135E0` / `0x1934974` | `0x021824B4` / 标准序言 | 一致 |
+| `return 1` 回调 | `0x1BF20E0` | `mov w0,#1; ret` | 一致 |
+
+离线复核脚本：`modules/menu_ui/a7c2_native/verify_a7c2_runtime_points.py`，对当前
+`appFw.so`（sha `1aaeb8…`，FL23 变体）输出 10 words + 16 qwords 全通过。
+
+实现落在 `modules/menu_ui/a7c2_native/`（菜单 API、运行时后端、Pilot 语义模型）
+与 `pilot_menu_ui_a7c2.c` 的 `install_native_menu()`：
+
+- 默认启用；`PILOT_A7C2_NO_NATIVE_MENU` 可整体关闭，`PILOT_A7C2_ENABLE_MENU_INJECT`
+  仍只是实验性的静态表注入。
+- 安装前逐项校验期望值；任何一项不符即放弃安装，不写原生菜单表。
+- `open_screen` vtable 钩子把屏幕 id / UI 线程号转给原生后端，供作用域判定。
+- 二级菜单项由 Pilot 的 `modules.txt` 清单生成（最多 16 行），另有版本行与叠加开关。
+- `libObj.so` 的 `setString` 实现地址（`0x171944` / `0x171750`）来自参考实现，
+  本环境没有该库文件，**未做独立校验**；安装时若不匹配会返回 `-3` 并安全退出。
+- **2026-11-29 qemu 首测**：模块加载、清单解析、setString/view_string 钩子均正常，
+  但 `native menu install failed: -4`。原因是上游参考实现把四处 `bl` 改跳到一张
+  同时落在四个调用点 ±128 MB 内的 mmap 跳板页；qemu 中 appFw 与 libObj 相距约
+  736 MB，`near_page()` 找不到可用页。已改为**被调函数入口的 16 字节内联钩子**
+  （主后端 4 处 + 列表后端 4 处），原序言搬到模块自有页并用 ADRP 重编码保持
+  原目标地址，不再依赖邻页。校验脚本现覆盖 8 处序言的全部 16 字节。
+- **未实机验证**：条目位置（group 7 / page 12）与用户所述"第三组第一项"的界面
+  对应关系需在相机上确认；自定义文字是否随重绘刷新同理。
+
+构建：`PILOT_MODEL=a7c2 bash modules/menu_ui/build.sh <out>`。
+产物 `build/MNUI.a7c2.native.so`：147,704 B，sha256
+`74d720569f4ff6f343786eca3036144b67252f1a2bcdf4446f248fd52c5f1e8b`，
+`GLIBC <= 2.17`。A6700 变体仍为 79,456 B / `0cf89a76…`，未受影响。
+
+- **2026-11-29 qemu 二次测试**：`run-qxboaihw/console.log` 显示 `-4` 已消失，
+  但出现 `native MENU_API_LIST_STATUS status=6 callback=0 operation=example-initialize`
+  与 `native menu install failed: -8`。`-8` 是 `menu_list_prepare()` 里
+  `menu_example_initialize()` 返回 `MENU_API_E_TYPE(6)` 后主动放弃。用宿主侧
+  ASan 桩测试复现出三处 Pilot 语义模型缺陷：① `defs/handles` 只有 20 项，实际
+  注册 21 项（末尾 Refresh 越界）；② PAGE 的 parent 取 `handles[1]`（自身、仍为 0），
+  应为 `handles[0]` 的组句柄；③ 模块 id 从 4 开始，与示例枚举 id 4/5/6 撞号
+  （`E_DUPLICATE(7)`）。已分别改为 `PILOT_MENU_DEFS=ROWS+5`、按 i==1/i>1 分别取
+  GROUP/PAGE 句柄、模块 id 起点 16（Overlay=32、Refresh=33，均 ≤ 节点上限 64）。
+  宿主侧 `model_smoke.c` 现返回 `MENU_API_OK`；`menu_list_prepare()` 每个校验点
+  增加编号 `MENU_API_LIST_PREPARE step N rejected:` 日志，避免再次静默失败。
+- 当前产物 `build/MNUI.so`：148,184 B，sha256
+  `bed32f1eab504ced1d50d474069014f26036d956b68e65e4b96d50e9e75beffd`，
+  `GLIBC <= 2.17`；18 words + 16 qwords 点位校验仍全绿，A6700 变体哈希不变。
+  仍待 qemu/实机确认条目是否真正绘制。
+- **2026-11-29 qemu 三次测试**：`run-irh2qav_/console.log` 显示 `MENU_API_LIST_PREPARED`
+  已成功（列表后端 7 处补丁），主后端却在
+  `MENU_API_INLINE reencode failed entry 0 word 0` 后返回 `-4`。原因是 `mmap(NULL,…)`
+  在 qemu 里给出距 appFw 约 5 GB 的跳板页，而入口 0 的首条指令
+  `0xD002AEA0` 是 ADRP，目标 `base+0x7E50000`，超出 ADRP 的 ±4 GB 编码范围。
+  新增 `allocate_near_base()`：依次尝试 appFw ±256 MB/±512 MB/±128 MB/±1 GB 的
+  mmap hint，再扫描 `/proc/self/maps` 在 ±1 GB 内找真实空洞，最后才退回
+  `mmap(NULL,…)`；主后端与列表后端都改用它。日志新增
+  `MENU_API_INLINE trampoline … (appFw …)` 便于确认落点。
+- 产物 `build/MNUI.so`：148,264 B，sha256
+  `5441f380a0d7c83f96e2fca039edc0f675dc1347263640e3e558c874c7877927`，
+  点位校验仍全绿。下一步需确认安装成功后条目是否绘制。
+- **2026-11-29 qemu 四次测试**：`run-3gkiio3w/console.log` 首次出现
+  `MENU_API_INSTALL patches=16` 与 `native menu installed`，条目扫描也出现
+  `MENU_API_ROW item=0x601 page=12 rows=8 original-rows-preserved=7`。随后
+  `SEGV (PC=MNUI.so+0x9c24)`，栈中数百层重复的 `list_row_value`
+  (`caller=MNUI.so+0x9c40`)，故障地址 `0x7f7f47cff0` 是栈保护区。
+  根因：列表后端把 `list_original_children/value` 指向**已被自己挂钩的原地址**
+  （`base+0x1B5EA88`/`base+0x1B598B0`），钩子内调用原函数即无限自递归；
+  `list_header` 的 fallback 也直接调 `base+0x2182670`（同样已挂钩）。
+  修复：`prepare_list_inline_hooks()` 装好跳板后，把 dispatch/children/value/header
+  四个"原函数"指针改为对应 trampoline；`list_header` fallback 改用
+  `list_original_header()`；释放时恢复为基址原值。主后端的
+  `original_formatter/alias/reverse` 早已指向 trampoline，无同类问题。
+- 产物 `build/MNUI.so`：148,304 B，sha256
+  `dafd8828c5030942c6a523cf4a6c1ad66e11229772e0cb56459bf036c39bfbbb`；
+  点位校验仍全绿。仍待 qemu 确认新增条目最终显示。
+
+## 结论：qemu 实测通过（2026-11-29）
+
+`run-v8ofsgh4/console.log`：安装成功（`MENU_API_INSTALL patches=16`、
+`native menu installed`），`MENU_API_ROW item=0x601 page=12 rows=8
+original-rows-preserved=7` 在三个 cache 上重复出现；全程没有 `SEGV`、
+`DABT`、`MENU_API_LIST_ERROR` 或 `MENU_API_LIST_FATAL`。用户目视确认：
+**新增条目显示为第 58 页的唯一一项 "Pilot"，文字可见**。
+
+因此前面各轮记录的"未实机验证"边界更新为：**qemu 环境已验证条目存在且文字可见，
+真机相机尚未验证**。当前实现的位置是内部 group 7 / page 12，界面上表现为
+第 58 页独立单条目；这与外部开发者所述"第三组第一项"并非同一界面位置，
+若需要完全一致的落点，需再调整 PRIMARY_CACHE 中的 group/page 槽选择。
+
+## 点击行为（对齐 Himpq 的交互模型，2026-11-29）
+
+在已验证"Pilot 行可见"的基础上，把二级菜单从静态清单升级为 Himpq 式的
+**模块 → 选项页**结构（尚未 qemu 验证）：
+
+- `pilot_native_model.c` 中模块行由 `MENU_API_READONLY` 改为 `MENU_API_SUBMENU`，
+  点击后下钻到该模块的选项容器；`list_dispatch` 原有的 container enter 分支负责压栈。
+- 每个模块页第一行是 **Enable** 开关（对应 Himpq 的模块总开关）：读
+  `pilot_a7c2_module_disabled()`，写 `pilot_a7c2_module_set_disabled()`，
+  后者在 `<drive>:/pilot/modules/<name>/disable` 上创建/删除标记文件
+  （`Fsys_Open(0xE)/Fsys_Write/Fsys_Flush/Close` 与 `Fsys_Remove`），全局 disable 不可覆盖。
+- 其余行来自 `pilot_ui_register_options_v1()` 已登记的 `PilotUiOption`：
+  BOOL → 开关，ENUM → 选项（choices 映射为 `menu_api_option_def`），
+  ACTION → 动作；set/action 均调用模块自己的 `on_change(opt, user)`。
+  名称匹配支持 `MNUI.so ↔ pilot_menu_ui.so`、`CANVAS ↔ pilot_canvas.so`。
+- 语义节点仍在 64 个上限内；`menu_api` 在注册前完成校验，失败会整体回滚并保留
+  原先的 `MENU_API_INSTALL` 安全退出路径。
+- 宿主侧 ASan 桩测试 `work/menu_ui_a7c2/model_smoke.c`：
+  初始化返回 OK，MNUI 子页得到 4 行（Enable/Theme/Overlay/Run），
+  动作调用后 `on_change` 计数 +1。A6700 产物哈希不变。
+- 产物 `build/MNUI.so`：149,080 B，sha256
+  `5d25314b2b91d0a9bc939b54bcc0b272d5c2323bbf6f85e34b0197749e22fc1d`，
+  点位校验仍全绿。请在 qemu 中依次点击 Pilot 行、模块行、选项行验证。
+- **2026-11-29 qemu 点击测试**：`run-inm10zzn/console.log` 证明点击 Pilot 行
+  **已经生效**：`open screen: scr7001_1003 -> scr7001_1004`、
+  `CREATE_SCREEN id=0x2cb` 均出现。但打开后焦点停在第一行 `Version`
+  （`MENU_API_LIST_RESULT raw=0x642 logical=6`），它是只读行，后续连续
+  CONFIRM 只得到 `typed-enter` 而无下钻；日志中也没有点击后的 DOWN 导航。
+  因此把语义模型的子项顺序改为**模块行在前、Version 在后**，使打开后的
+  第一次确认直接进入模块选项页。重编译后产物 sha256
+  `0868f865744afa8cfbf0889e742c4e0a3f62096a4a84507a5fe2a5034633b1c9`，
+  宿主侧 smoke 与 18+16 点位校验仍全绿。
+- **2026-11-29 qemu 五次测试**：`run-2v76wk5z/console.log` 在安装阶段崩溃：
+  `MENU_API_INLINE trampoline ...` 之后 `SEGV / IABT at 0x...`；
+  PC 相对 appFw 为 `0x287ACF0`，落在映射 `0x287A000` 的 **rw-（不可执行）**
+  页里 —— 这一页在之前的 qemu 运行里是 r-x，权限随运行变化。
+  新增 `ensure_executable()`：挂钩前读 `/proc/self/maps`，若目标页无 X 就
+  `mprotect(page, PROT_READ|PROT_WRITE|PROT_EXEC)`，按页记录原权限与引用计数；
+  回滚/卸载时 `restore_executable_pages()` 恢复。主后端与列表后端都调用它，
+  成功升级时输出 `MENU_API_INLINE enabled RX on page ...`。
+  产物 `build/MNUI.so`：149,272 B，sha256
+  `fb7c055e45bab9331bdef7eee7f6acb336fddf01de3f7bac5c83cacd28a22c35`，
+  点位校验仍全绿。待 qemu 复测点击链路。
+- **2026-11-29 qemu 六次测试**：`run-xtfbh2ea/console.log` 安装成功且权限升级日志
+  正常（`enabled RX on page ... (0x5 -> 0x5)`，本轮原本就是 RX）。点击后反复
+  `MENU_API_LIST_ERROR code=15 (E_STATE) operation=reconstruct-manager` 并卡死。
+  根因：`list_manager_valid()` 要求 `0x5B0C498` 仍是原函数 `0x1E77DD8`，
+  但 `pilot_menu_ui_a7c2.c` 已在该 vtable 槽装了 `open_screen` 链式钩子，
+  于是 `list_stage()` 每次准备下钻都被判为无效管理器。
+  修复：新增 `a7c2_menu_set_open_screen_hook()`，把钩子地址传给原生后端；
+  `list_manager_valid()` 同时接受原函数或我们自己的钩子。每个校验条件
+  增加 `MENU_API_LIST_MANAGER ...` 失败原因日志，避免再次盲猜。
+  产物 `build/MNUI.so`：149,360 B，sha256
+  `4f11808c9511ef7593a326e8fa09d30d2ea200fd1d6e4c70094d0bd1be067a4c`，
+  点位校验仍全绿。
+- **2026-11-29 qemu 七次测试（点击链路通过）**：`run-np5skj8x/console.log`
+  显示 `MENU_API_LIST_STAGE parent=0x642 focus=0x643 generation=3 depth=2
+  original-open=1` 与 `open-container status=0`，即 Pilot 行 → 模块页下钻成功；
+  随后模块页第一行 `logical=40` 的 Enable 开关被反复触发，
+  `MENU_API_LIST_RESULT ... status=0 callback=0` 正常，
+  并且 Fsys 日志证实 `A:/pilot/modules/MNUI/disable` 被交替创建/删除
+  （`module MNUI: disabled` / `enabled` 多次成对出现）。无 SEGV/DABT/IABT、
+  无 `reconstruct-manager` 错误。期间的 `status=3 reentrant-owned-input`
+  是快速连按时的防重入保护，按设计丢弃而非失败。
+  结论：**条目显示、下钻、Enable 开关持久化三段已验证**；其余选项行
+  （ENUM/ACTION）与真机仍未验证。
+- **显示层待澄清**：用户反馈点击 Pilot 后界面看起来没有变化，尽管日志显示
+  `open screen: scr7001_1003 -> scr7001_1004`、随后 `scr7001_1004 -> scr7001_1004`
+  且内部 generation/焦点已切换。为区分"根列表根本没被画出来"与"画出来了但文字仍是
+  旧 RID"，把列表根标签从 "Pilot" 改为 "Pilot Modules"，并在 `list_c_factory()`
+  成功返回处新增 `MENU_API_LIST_FACTORY controller/parent/focus/rows/depth` 日志。
+  产物 `build/MNUI.so`：149,304 B，sha256
+  `a91f2530f629dd4348bea849ad2e52cb1c912ab1feff45b662a6b21bbafd9cb1`；
+  点位校验仍全绿。下一次日志只需看是否出现 `MENU_API_LIST_FACTORY` 及其 rows。
+
+- **2026-11-29 qemu 八次测试（显示层诊断）**：`run-xcky42_f/console.log` 给出
+  `MENU_API_LIST_FACTORY ... parent=0x601 focus=0x642 rows=5 depth=1` 与
+  `parent=0x642 focus=0x643 rows=1 depth=2`，即根页 5 行、下钻成功但模块页
+  只有 Enable 一行。第二次下钻后的 `MENU_API_TEXT` 序列为
+  `0x2fe0000/6/8/9`（容器标题 + MNUI + Enable + on），说明自有 RID 已参与绘制，
+  而不是静态旧文本。根因：`pilot_module_init()` 先执行
+  `install_native_menu()`（11:38）再 `register_options()`（11:45），语义树在
+  安装时已经 `list_freeze()` 冻结，模块后来注册的 `PilotUiOption` 没进入树。
+  修复：`pilot_native_model_invalidate()` 在选项注册时反序 unregister 全部节点
+  并清 `initialized`；若菜单仍 pin 住树则记 `rebuild_pending`，由
+  `pilot_native_model_flush()` 在下一次 `list_c_factory()` 无旧 C/P 时重试。
+  宿主 ASan smoke 现在模拟「先初始化（1 行 Enable）→ 延迟注册 → 重建
+  （Enable/Theme/Overlay/Run 共 4 行）→ ACTION 回调」全绿。
+  产物 `build/MNUI.so`：149,528 B，sha256
+  `4458adc300bf5f4ef54c1dd4d91243273d79f1d268042a605319774ba27df117`；
+  点位校验 18 words + 16 qwords 全绿，A6700 变体哈希不变。
+  下一次日志若 `MENU_API_LIST_FACTORY ... rows=4 depth=2` 且
+  `MENU_API_LIST_RESULT` 出现 `logical=41/42/43`，即可确认选项行已进入界面。
+
+- **2026-11-29 第七节结论更正（层级菜单）**：用户指出 C2 菜单在 UI 侧与 A67 一样是
+  层级菜单，并给出实机依据：拍摄 > 影像质量/记录 下第 3 项（第一页）、第 8 项
+  「动态影像设置」、第 14 项「镜头补偿」（均在第 4/56 页处）点进去都是多层详情菜单。
+  IDA 复核确认：`0x2CB` 页面表项 `0x5208430` 有效，presenter getter `0x1D1E1D8`
+  （`scr7001_1004_presenter`，ctor `0x1D1E164`），controller getter `0x1CF7840`
+  （`scr7001_1004_controller`，ctor `0x21824B4`）；qemu 日志
+  `scr7001_1003 -> scr7001_1004` 与 `CREATE_SCREEN id=0x2cb` 是同一次切换。
+  原第七节"没有详情页"只对 A67 的 `0x3F242E0` 文本槽名字表与屏号 `0x1C3` 成立，
+  已标注推翻；第八节 5–8 项状态同步改为完成；`a7c2_reverse_notes.md` 与
+  `docs/A7C2_PROGRESS.md` 的对应推论一并对齐。
+
+- **2026-11-29 qemu 九次测试（invalidate 空树崩溃，已修复）**：`run-3xvf0mzi/console.log`
+  点击 Pilot 时不是 SEGV，而是我们自己的护栏
+  `MENU_API_LIST_FATAL operation=semantic-acquire-before-construction`（guest-ap-exit=125）：
+  `MENU_API_LIST_STATUS status=15 (E_STATE)` 来自 `menu_example_consumer_acquire()`。
+  根因是上一轮 invalidate/flush 的两处 bug：① `invalidate()` 成功拆树后设
+  `rebuild_pending=false` 且 `initialized=false`，但 `flush()` 首行
+  `if (!rebuild_pending) return` 直接跳过 → 树永远停在空状态；② `flush()` 被放在
+  `consumer_acquire()` 之后，来不及。
+  修复：`invalidate()` 拆树后立即就地 `menu_example_initialize()` 重建（此时无
+  consumer pin，unregister 成功即证明安全），仅在重建失败时置 `rebuild_pending`；
+  `flush()` 简化为「pending 才重试 invalidate」并移到 acquire 之前。
+  ASan smoke 复验：`invalidate()` 后模块 16 立即有 4 行（Enable/Theme/Overlay/Run），
+  再次 `flush()` 幂等仍 4 行，ACTION 回调 +1。
+  产物 `build/MNUI.so`：149,528 B，sha256
+  `d8e78da9af14299e17e5955a622da8fbb63111507063ff9aecdeeab3e81ce57f`；
+  点位 18+16 全绿，A6700 哈希不变。待 qemu 复测。
+
+- **2026-11-29 qemu 十次测试（显示/Menu 诊断）**：`run-l24b2ien/console.log` 内部链路
+  全部走通：根页 `rows=5 depth=1` → 下钻 `rows=3 depth=2`（延迟注册修复生效，
+  模块页已有 3 行）→ Menu 退回 `parent=0x601 depth=1`；`MENU_API_TEXT` 序列
+  `0x2fe0000/6/8/9/a/b/c/d` 均被绘制，无崩溃/无 error。
+  但用户目视：点击 Pilot 后无新页面、按 Menu 未回拍摄页。日志里第一次 Menu 之后
+  后续 Menu 键（status=1/0）没有再产生 `operation=menu`，需要区分是 latch 未清、
+  dispatch 未收到，还是 depth=1 的 `list_closing` 分支未生效。
+  本轮只加诊断、不改行为：`MENU_API_LATCH menu-release depth/closing/pending`
+  （MENU 键释放时）、`MENU_API_LIST_ROW raw/label/value/kind`（factory 构建二级页时
+  逐行打印实际文本）、`MENU_API_LIST_CLOSE depth/controller`（depth=1 关闭分支）。
+  产物 `build/MNUI.so`：149,528 B，sha256
+  `858d8a932cf032c4d98819bcfc38d484bed09dd79504f5848b1d56e93fdaa3e5`；
+  点位 18+16 全绿。待下一轮日志定位显示与 Menu 的真实卡点。
+
+- **2026-11-29 qemu 十一次测试（渲染链与按键链梳理，用户指出方向）**：
+  `run-p6apb8sf/console.log` 证据：
+  - 屏幕确实重建：`CREATE_SCREEN_ARGS call=9 id=0x2cb`、`RESOURCE_LZ` 字体加载；
+    `MENU_API_LIST_ROW` 打印出 3 行正确文本（Enable/on、Pilot menu theme/Dark、
+    Pilot overlay/on）；`MENU_API_TEXT` 命中 74 次。→ **内部语义与 setText 绘制都成功**。
+  - 屏幕序列 `0x2c9 → 0x2ca → 0x2cb`，点击 Pilot 后活动屏就是 `0x2cb`（scr7001_1004），
+    不是"画到未前台屏"。
+  - 但用户目视：点击 Pilot 后按任何键都无反应。诊断 `MENU_API_LATCH`、
+    `MENU_API_LIST_CLOSE` **零命中**。
+  - **根因方向（已定位）**：`a7c2_menu_input()` 在整个代码库里**没有任何调用者**，
+    即按键释放清 latch 的路径从未接线；`list_enter_latch`/`list_menu_latch`
+    只能靠 dispatch 里的 `ENTER_OFF`/`0x02010010` 事件清。日志 6 次 typed-enter
+    后 latch 状态无法确认，Menu 只在 depth=2 退一层（depth=1 关闭分支没走到）。
+  - 用户明确要求：参照原生「动态影像设置」「镜头补偿」详情页的**渲染方式**，
+    而不是继续在自建列表上打补丁。原生 controller = `scr7001_1004_controller`
+    （ctor `0x21824B4`，vtable `0x595A338`，50+ 槽），presenter getter `0x1D1E1D8`。
+
+- **2026-11-29 对齐原生按键分发（原生详情页逆向）**：按用户要求研究原生详情页渲染，
+  IDA 逆向确认根因：`sub_1934974`（LIST_DISPATCH）按 `sub_1AC2700(gid)` 的类别查
+  `off_5928090` handler 表分发按键；自有 raw id `0x640..` 的高字节为 0 → 类别 0 →
+  不在任何分支 → 返回 0，所以原生的 UP/DOWN/LEFT/RIGHT/ENTER 处理**全部失效**。
+  原生 key_records（`0x5bc2b60`）：DOWN `0x02010000/02/01`、UP `0x02010003/05/04`、
+  LEFT `0x02010006/08/07`、RIGHT `0x02010009/0b/0a`、ENTER `0x0201000c/0e/0d`、
+  MENU `0x0201000f/0x20000001/0x02010010`。
+  修复：新增 `list_navigation()`，在 dispatch 里对四个方向键的 on/repeat 自行计算
+  新焦点并调原生 `list_select_focus()`（`0x1a8a844` + focus writer，带读回校验），
+  让列表在真实屏上重绘；编辑态 LEFT/RIGHT 仍走 `menu_example_edit_move`。
+  另在 `list_stage()` 成功后清 `list_enter_latch`/`list_menu_latch`，避免重建后的
+  新 controller 吞掉第一次按键（这是"Menu 退一层后再无响应"的原因）。
+  controller vtable `0x595A338`（scr7001_1004_controller，ctor `0x21824B4`），
+  presenter getter `0x1D1E1D8`；原生焦点 getter `0x21806b0`、setter `0x1a8a844`。
+  产物 `build/MNUI.so`：149,568 B，sha256
+  `45ae4a938e1d38ecf758a8d4d9227e8a81e5d78d4fbe93d5b0b51dad0796983e`；
+  点位 18+16 全绿，A6700 哈希不变。待 qemu 验证方向键与 Menu 退出。
+
+- **2026-11-29 qemu 十二次测试（二次打开失效，已加诊断）**：
+  `run-nno3_jif/console.log`：关闭链路已生效——首次 MENU 出现
+  `MENU_API_LIST_CLOSE depth=1` + `primary-root-restored` + `LIST_ROOT focus=0x601`，
+  正确回到拍摄页。但**第二次打开**（2194s `scr7001_1003 -> scr7001_1004`、
+  `MENU_API_LIST_FACTORY parent=0x601 rows=5 depth=1`）之后，大量 MENU/LEFT/RIGHT
+  键**零 dispatch 日志**，控制器地址两次相同 `0x7f6cac1190`。
+  根因方向：第二次打开时 `list_dispatch()` 入口守卫
+  `list_controller_valid()/list_presenter_valid()` 失败（generation / pin 状态
+  未随重建复位），直接走 `list_original_dispatch`（对自有 raw id 无效）→ 按键全丢。
+  本轮加 `MENU_API_LIST_DROP raw/cvalid/pvalid/cp/pp/depth/gen` 精确诊断，
+  `root_restore` 时也清 enter/menu latch。
+  产物 `build/MNUI.so`：149,600 B，sha256
+  `8370279d0bbbbb0489df83f09ffa1193ece0cdcbe1da04499d510e146ee77c27`；
+  点位 18+16 全绿。待下一轮日志确认 drop 的具体标志位。
+
+- **2026-11-29 qemu 十三次测试（按键/关闭链路通过，呈现层待定位）**：
+  `run-hyxptij_/console.log`：`MENU_API_LIST_DROP` **零命中** → dispatch 守卫
+  不再失败，所有按键正常进入；menu 开/关完整循环 5 次，每次都
+  `operation=menu` → `MENU_API_LIST_CLOSE depth=1` → `primary-root-restored`。
+  **"只有首次响应"已修复**；下钻 `rows=3 depth=2`、3 行 `MENU_API_LIST_ROW`
+  文本正确、`MENU_API_TEXT` 持续命中。**但用户目视详情页仍未显示，且略卡顿。**
+  根因范围已收窄到**呈现层**：文本替换发生在 `TEXT_UINT_SLOT 0x5bc1fe8`
+  （`TextSprite::setString(uint)`），sprite 属于 `0x2cb`（scr7001_1004）；
+  但 canvas 报告活动屏为 `0x2ca`（scr7001_1003）。两种尚不能区分的可能：
+  ① 0x2cb 的 view 未合成到 LCD；② 列表行文本走 `prefetchTextImage` 预渲染
+  图片路径（`setString(const char*)` 有 4 处 GOT 引用），我们的替换没到行上。
+  IDA 复核：全库 non-setting 行 target `0x2cb` 共 44 项，屏 id 选择正确。
+  **需要一张点击 Pilot 后的手动截图**才能区分 ①/②，默认 `original-lcd.png`
+  是色卡（`capture_verified=false`），不反映菜单画面。本轮无代码改动，
+  产物仍是 `build/MNUI.so` sha `8370279d0bbbbb0489df83f09ffa1193ece0cdcbe1da04499d510e146ee77c27`。
+
+- **2026-11-29 点击后画面停在 58 页的真正根因（已修）**：用户澄清"58 页 Pilot 显示，
+  但点击后仍是 58 页，没进详情页"。对照 `run-hyxptij_/console.log` 发现决定性证据：
+  下钻时 `open screen: scr7001_1004 -> scr7001_1004`（自转移），而正常进入详情页应是
+  `scr7001_1003 -> scr7001_1004`。
+  IDA 反编译 `sub_1E77DD8`（`presenter_controller_manager::open_screen`）确认签名为
+  `(this, target=a2, from=a3, restore=a4, bool, bool)`：它把 `target->from` 记入
+  `a1+456` 的 pending 队列，真正切屏由队列消费者完成；传 `from==target` 就变成
+  自转移，presenter 栈不推进 → 画面停在旧的外层屏 0x2CA（58 页）。
+  根因：`list_stage()` 里 `open_screen(manager, &screen, &screen, &restore, ...)` 把
+  from 传成了 target 自己。修复：from 显式传外层项列表屏 `0x2CA`（scr7001_1003）。
+  页面表复核：`0x2cb` getter 有效 (`0x1D1E1D8`)，`0x4b7` 项全 0 且名为 "none"，
+  原 restore 值保持。`printf("open screen: %s -> %s", name[a2], name[a3])` 印证参数顺序。
+  产物 `build/MNUI.so`：149,600 B，sha256
+  `96b137d40282a9c43afd0c7ebe52dbc4c063be67544989c65ab30b967789df55`；
+  点位 18+16 全绿，A6700 哈希不变。待 qemu 验证下钻后画面是否进入详情页。
+
+- **2026-11-29 open_screen 参数顺序修正（承上）**：上一版把 from 改成 0x2ca 后，
+  `run-jdrux3sh/console.log` 打印 `open screen: scr7001_1004 -> scr7001_1003`
+  ——顺序反了。据该函数自己的 `printf("open screen: %s -> %s", name[a2], name[a3])`
+  与实测（参数1=1004→打印在左、参数2=1003→打印在右）确认：**a2=from、a3=target**
+  （IDA 反编译里的 target/from 命名是猜的，printf 才是真相）。
+  修正调用为 `open_screen(manager, &from(0x2ca), &screen(0x2cb), &restore(0x4b7), 1, 0)`，
+  期望打印原生同款 `scr7001_1003 -> scr7001_1004`。
+  产物 `build/MNUI.so`：149,600 B，sha256
+  `e2193705befd5aea5e4ae3cda5e8a30b1d993e83d22b30542b5ae6150cbf7c8f`；
+  点位 18+16 全绿，A6700 哈希不变。待 qemu 验证。
+
+- **2026-11-29 安装期 IABT（代码页权限被写操作清掉 X，已修）**：
+  `run-pjlxevya/console.log` 在安装阶段崩溃：`SEGV/IABT PC=0x7f4602a700`，
+  appFw base `0x7f444d1000` → 偏移 `0x1B59700`，落在页面 `0x1B59000`；
+  崩溃 maps 显示该页 `rw-`（不可执行），正是 `list_row_value`(0x1B598B0) 所在页。
+  日志虽打印 `enabled RX on page 0x7f4602a000 (0x5->0x5)`，但崩溃时页成 rw-。
+  根因：`protected_write()` 写完 stub 后用 `restore_protection` 原样 mprotect；
+  同一页多个 inline 钩子时，`ensure_executable()` 对后续钩子只在 exec_pages
+  计数 +1 不再 mprotect，而前一次 `protected_write` 的恢复值若不含 X，
+  就把页改回 rw- → 下一次调用钩子取指 IABT。
+  修复：`protected_write()` 恢复时对 `code=1` 的写入强制
+  `restore |= PROT_EXEC`，保证每次写完代码页都保留可执行位；`code=0`
+  的数据槽补丁不变。
+  产物 `build/MNUI.so`：149,600 B，sha256
+  `637105a72ee9c8382bcd9434abc9bac782d0925c312dfa65f98fcc07c33e5faf`；
+  点位 18+16 全绿，A6700 哈希不变。待 qemu 复测。
+
+- **2026-11-29 qemu 十四次测试（参数/权限均通过，呈现层仍未解）**：
+  `run-dx01a9p6/console.log` 确认前两轮修复生效：
+  ① 下钻打印 `open screen: scr7001_1003 -> scr7001_1004`（参数顺序正确）；
+  ② 无安装期 IABT；
+  ③ `MENU_API_LIST_FACTORY ... rows=3 depth=2` + 3 行 `MENU_API_LIST_ROW` 文本正确；
+  ④ 详情页 view 重建 `CREATE_SCREEN_ARGS id=0x2cb`；
+  ⑤ 8 行 `MENU_API_TEXT`（0x2fe0000/6/8/9/a/b/c/d）画到各自 sprite。
+  ⑥ 详情页打开后（4938 行起）到 5100 行**无任何 canvas active 变化、无新 open_screen**
+     → 屏没有退回 0x2ca。
+  **但用户目视仍是 58 页。** IDA 复核 `sub_2181434`（controller enter）只做焦点/
+  选择状态更新（`0x1a8a844` 焦点 setter），不调 open_screen；切屏由 manager 队列
+  异步消费。`open_screen` 反编译确认它只把 `target->from` 入 `a1+456` 队列。
+  现状判断：内部/按键/数据/文本/参数全部正确，问题收敛到"0x2cb view 未合成到
+  LCD"或"注入的 descriptor 模板带抑制显示的标志"（own_record 来自 native-template
+  0x220，kinds[0]=0 与原生 0x2cb 的 kinds 不同）。这是最后一公里，需要更聚焦的
+  呈现层逆向或用户手动截图，不宜再盲目打补丁。

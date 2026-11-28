@@ -63,21 +63,22 @@ PILOT_MODEL=a7c2 bash modules/menu_ui/build.sh
 
 ### ILCE-7CM2 (A7C II)
 
-**当前不在相机菜单里提供入口。** 实测证明 A7C II 的菜单条目名称与点击目标由条目 id
-查表决定（表编译在 `appFw.so` 内），描述符里的 label 与目标屏不参与，文本又是预渲染
-图片；因此自定义条目必然是空行 + 「此功能被禁止」。证据与对照实验见
-[A7C2_PORT_STATUS.md](A7C2_PORT_STATUS.md) 与
-[a7c2_reverse_notes.md](a7c2_reverse_notes.md)。
+**通过运行时菜单缓存提供 Pilot 入口**（qemu 中已实测看到文字；真机未验证，
+安装前会逐字节校验固件）。
+静态菜单表里的条目确实由 id 查表决定名字/目标，改它只会得到空行 + 「此功能被禁止」；
+但运行时 primary-menu cache 可以新增条目 `0x601`，由固件自己的 catalog 解析，
+再用 `setString` 钩子提供自定义文字。实现与 IDA 校验清单见
+[A7C2_PORT_STATUS.md](A7C2_PORT_STATUS.md) 第十八节。
 
-A7C II 后端现在只做三件不侵入原厂 UI 的事：
+A7C II 后端做四件事：
 
-- 读 `/pilot/modules.txt` 得到模块清单；
+- 读 `/pilot/modules.txt` 得到模块清单，并在二级菜单里逐行显示；
 - 注册模块选项（`pilot_ui_register_options_v1`）；
-- 安装 `TextSprite::setString` 与 `view_string::draw` 两个 hook，把自定义 RID
-  （`0x02FFFxxx`）换成模块持有的字符串。
+- 安装运行时菜单后端（条目 `0x601`、信息屏 `0x220`、二级列表 `0x2CB`）；
+- 安装 `TextSprite::setString` 与 `view_string::draw` 两个 hook，把自定义文本交给固件。
 
-菜单注入是编译期选项（`-DPILOT_A7C2_ENABLE_MENU_INJECT`），默认关闭。打开后它会改
-原生菜单表，只适合继续做实验。
+运行时菜单默认启用；用 `PILOT_A7C2_NO_NATIVE_MENU` 可关闭。旧静态表注入仍是编译期
+实验选项（`-DPILOT_A7C2_ENABLE_MENU_INJECT`），默认关闭。
 
 模块开关用文件标记：全局 `/pilot/disable`，或 `/pilot/modules/<名>/disable`。
 
@@ -114,9 +115,10 @@ A7C II 的菜单 UI 与 A6700 同源（索尼四代机共用一套设计），�
   （`0x01B5E140` 的 switch），目标屏同样按 id 查表；文本经
   `ResourceManager::prefetchTextImage` 预渲染成图片。描述符只提供可用性与回调。
 
-因此 A7C II 后端保留可复用的技术积木（菜单表定位与原地写入、逐行门控
-`sub_1B60228` hook、non-setting 描述符模板、`view_string::draw` 文本替换），但不向
-原厂菜单里插条目。
+这两条只否定"静态表 + 自定义 gid"的路线。现行后端改走运行时 primary-menu cache：
+新增的 `0x601` 由固件 catalog 解析，文字经 `setString` 钩子换成 Pilot 自有内容，
+二级列表复用 `0x2CB` 的原生控制器。旧技术积木（菜单表定位与原地写入、逐行门控
+`sub_1B60228` hook、non-setting 描述符模板、`view_string::draw` 文本替换）仍保留。
 
 细节与实测偏移见 [A7C2_PORT_STATUS.md](A7C2_PORT_STATUS.md) 与
 [a7c2_reverse_notes.md](a7c2_reverse_notes.md)。

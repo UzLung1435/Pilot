@@ -35,11 +35,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include "../../patch/pilot.h"
 #include "pilot_ui.h"
 #include "offsets_a7c2.h"
+#include "a7c2_native/a7c2_201_menu.h"
 
 PILOT_DECLARE_MODULE_MODEL();
 
@@ -688,6 +690,41 @@ static char pilot_drive_letter(void)
 
 /* True when the path can be opened at all.  The launcher marks a disabled
  * module with an empty "disable" file, so existence is the whole signal. */
+static int pilot_write_marker(const char *path)
+{
+    typedef int (*fsys_open_fn)(const char *, void **, int);
+    typedef int (*fsys_write_fn)(void *, const void *, size_t);
+    typedef int (*fsys_flush_fn)(void *);
+    typedef int (*fsys_close_fn)(void *);
+    fsys_open_fn f_open = (fsys_open_fn)dlsym(RTLD_DEFAULT, "Fsys_Open");
+    fsys_write_fn f_write = (fsys_write_fn)dlsym(RTLD_DEFAULT, "Fsys_Write");
+    fsys_flush_fn f_flush = (fsys_flush_fn)dlsym(RTLD_DEFAULT, "Fsys_Flush");
+    fsys_close_fn f_close = (fsys_close_fn)dlsym(RTLD_DEFAULT, "Fsys_Close");
+    void *handle = NULL;
+    const unsigned char zero = 0;
+    int ok = 1;
+
+    if (!path || !f_open || !f_write)
+        return 0;
+    if (f_open(path, &handle, 0xe) != 0 || !handle)
+        return 0;
+    if (f_write(handle, &zero, 1) != 1)
+        ok = 0;
+    if (f_flush && f_flush(handle) != 0)
+        ok = 0;
+    if (f_close && f_close(handle) != 0)
+        ok = 0;
+    return ok;
+}
+
+static int pilot_remove_marker(const char *path)
+{
+    typedef int (*fsys_remove_fn)(const char *);
+    fsys_remove_fn f_remove =
+        (fsys_remove_fn)dlsym(RTLD_DEFAULT, "Fsys_Remove");
+    return f_remove && f_remove(path) == 0;
+}
+
 static int pilot_path_exists(const char *path)
 {
     typedef int (*fsys_open_fn)(const char *, void **, int);
@@ -1053,6 +1090,119 @@ static void register_options(void)
         log_msg("option registration failed, status=%d", (int)st);
 }
 
+/* ------------------------------------------------------------------ */
+/* Native runtime menu entry (A7C II 2.01)                             */
+/* ------------------------------------------------------------------ */
+/*
+ * The static menu table cannot host a custom row: the firmware derives a
+ * row's name and click target from its numeric id (compiled-in switch), not
+ * from the descriptor.  The verified route is the runtime primary-menu cache:
+ * append item 0x601 to group 7 / page 12 and teach the native lookup helpers
+ * (alias/normal/reverse) and setString to use a Pilot-owned record and text.
+ * Every address used below was byte-checked against appFw.so 2.01 in IDA.
+ */
+#define A7C2_OPEN_SCREEN_SLOT      0x5B0C498ull
+#define A7C2_OPEN_SCREEN_IMPL      0x1E77DD8ull
+
+extern void pilot_native_menu_refresh_modules(void);
+extern void pilot_native_model_set_trace(void (*trace)(const char *, const char *));
+extern void pilot_native_model_invalidate(void);
+extern void pilot_native_menu_set_value(uint32_t value);
+
+typedef void (*open_screen_fn)(void *, void *, void *, void *, char, char);
+
+static open_screen_fn g_orig_open_screen;
+
+static void pilot_native_trace(const char *kind, const char *text)
+{
+    log_msg("native %s%s", kind ? kind : "", text ? text : "");
+}
+
+static void pilot_open_screen_hook(void *self, void *target, void *from,
+                                   void *restore, char a5, char a6)
+{
+    if (target) {
+        uint32_t screen_id = 0;
+        memcpy(&screen_id, target, sizeof(screen_id));
+        a7c2_menu_screen(screen_id, (unsigned long)(uintptr_t)self,
+                         (unsigned long)syscall(SYS_gettid));
+    }
+    if (g_orig_open_screen)
+        g_orig_open_screen(self, target, from, restore, a5, a6);
+}
+
+static int install_native_menu(void)
+{
+    uintptr_t slot = 0;
+    uintptr_t hook = (uintptr_t)&pilot_open_screen_hook;
+    int rc;
+
+    pilot_native_menu_refresh_modules();
+    pilot_native_menu_set_value((uint32_t)g_mod_count);
+    pilot_native_model_set_trace(pilot_native_trace);
+    a7c2_menu_set_open_screen_hook((unsigned long)(uintptr_t)&pilot_open_screen_hook);
+
+    rc = a7c2_menu_install((unsigned long)g_appfw_base, pilot_native_trace);
+    if (rc != 0) {
+        log_msg("native menu install failed: %d (firmware mismatch or unsupported)", rc);
+        return -1;
+    }
+    log_msg("native menu installed: item 0x601, group 7 page 12");
+
+    if (read_mem(A7C2_OPEN_SCREEN_SLOT, &slot, sizeof(slot)) != 0 || !slot ||
+        slot == (uintptr_t)&pilot_open_screen_hook) {
+        log_msg("open_screen slot unreadable (%p), screen tracking unavailable",
+                (void *)slot);
+        return 0;
+    }
+    /* pilot_canvas can hook this vtable entry first.  Chain through whatever
+     * is installed instead of demanding the stock implementation. */
+    if (slot != g_appfw_base + A7C2_OPEN_SCREEN_IMPL)
+        log_msg("open_screen already chained via %p", (void *)slot);
+    g_orig_open_screen = (open_screen_fn)slot;
+    if (patch_mem(A7C2_OPEN_SCREEN_SLOT, &hook, sizeof(hook)) != 0) {
+        log_msg("open_screen hook failed");
+        g_orig_open_screen = NULL;
+        return -1;
+    }
+    log_msg("open_screen hook installed");
+    return 0;
+}
+
+/* Accessors used by the native semantic model. */
+size_t pilot_a7c2_module_count(void) { return g_mod_count; }
+const char *pilot_a7c2_module_name(size_t index)
+{
+    return index < g_mod_count ? g_mod_names[index] : NULL;
+}
+int pilot_a7c2_module_disabled(size_t index)
+{
+    return index < g_mod_count && (g_all_disabled || g_mod_disabled[index]);
+}
+
+int pilot_a7c2_module_set_disabled(size_t index, int disabled)
+{
+    char path[128];
+
+    if (index >= g_mod_count)
+        return -1;
+    if (g_all_disabled)
+        return -2; /* global disable marker wins; do not fake a per-module change */
+    snprintf(path, sizeof path, "%c:/pilot/modules/%.*s/disable",
+             pilot_drive_letter(),
+             (int)(sizeof(g_mod_names[0]) - 1u), g_mod_names[index]);
+    if (disabled) {
+        if (!pilot_path_exists(path) && !pilot_write_marker(path))
+            return -3;
+    } else if (pilot_path_exists(path) && !pilot_remove_marker(path)) {
+        return -4;
+    }
+    g_mod_disabled[index] = (unsigned char)(disabled != 0);
+    log_msg("module %s: %s", g_mod_names[index],
+            disabled ? "disabled" : "enabled");
+    return 0;
+}
+
 /* Static text for the Pilot rows.  Real values are refreshed later, once
  * the menu screen tells us which row it is painting. */
 static void seed_texts(void)
@@ -1102,17 +1252,20 @@ static void *worker(void *arg)
     load_modules();
     log_msg("manifest: %u module(s)", (unsigned)g_mod_count);
     /*
-     * Menu injection is opt-in.  The A7C II menu derives an entry's name and
-     * click target from its id (looked up in tables compiled into appFw), so a
-     * row with our own id renders blank and refuses to open.  Verified on
-     * hardware: cloning a native id shows that entry's name and opens its page.
+     * Two menu routes exist.  The native runtime route is the supported one:
+     * it appends item 0x601 to the running primary-menu cache, so the row is
+     * resolved by the firmware's own catalog and gets custom text through the
+     * setString hook.  The static-table route is kept only as an experiment.
      */
+#ifndef PILOT_A7C2_NO_NATIVE_MENU
+    (void)install_native_menu();
+#else
+    log_msg("native menu entry disabled at build time");
+#endif
 #ifdef PILOT_A7C2_ENABLE_MENU_INJECT
     if (install_menu_group() != 0)
         log_msg("menu group NOT installed");
     (void)install_menu_item_hook();
-#else
-    log_msg("menu injection disabled (A7C II derives entry name/target from id)");
 #endif
     seed_texts();
     if (install_set_string_hook() != 0)
@@ -1187,6 +1340,7 @@ pilot_ui_register_options_v1(const char *module_name, PilotUiOption *options,
         if (strcmp(g_opt_registry[i].module_name, module_name) == 0) {
             g_opt_registry[i].options = options;
             g_opt_registry[i].count = count;
+            pilot_native_model_invalidate();
             return PILOT_STATUS_OK;
         }
     }
@@ -1199,10 +1353,28 @@ pilot_ui_register_options_v1(const char *module_name, PilotUiOption *options,
     slot->options = options;
     slot->count = count;
     ++g_opt_reg_count;
+    pilot_native_model_invalidate();
 
     log_msg("options registered: %s (%u entries)", module_name,
             (unsigned)count);
     return PILOT_STATUS_OK;
+}
+
+size_t pilot_a7c2_option_registry_count(void) { return g_opt_reg_count; }
+
+const char *pilot_a7c2_option_registry_module(size_t index)
+{
+    return index < g_opt_reg_count ? g_opt_registry[index].module_name : NULL;
+}
+
+PilotUiOption *pilot_a7c2_option_registry_options(size_t index)
+{
+    return index < g_opt_reg_count ? g_opt_registry[index].options : NULL;
+}
+
+size_t pilot_a7c2_option_registry_option_count(size_t index)
+{
+    return index < g_opt_reg_count ? g_opt_registry[index].count : 0;
 }
 
 /* ------------------------------------------------------------------ */

@@ -104,9 +104,23 @@ mkdir -p "$(dirname "$OUT")"
     -I "$ROOT/patch" -I "$MODULE_DIR" \
     -c "$MODULE_DIR/$SOURCE" -o "$TMP/menu_ui.o"
 
+OBJECTS=("$TMP/menu_ui.o")
+if [ "$MODEL" = "a7c2" ]; then
+    for native_src in menu_api.c pilot_native_model.c a7c2_201_menu.c; do
+        obj="$TMP/${native_src%.c}.o"
+        # shellcheck disable=SC2086
+        "$CC" -std=c11 -O2 -march=armv8-a -mno-outline-atomics \
+            -fno-stack-protector -fPIC -fvisibility=hidden -Wall -Wextra -Werror \
+            $MODEL_FLAGS $EXTRA_FLAGS "${INC_FLAGS[@]}" \
+            -I "$ROOT/patch" -I "$MODULE_DIR" -I "$MODULE_DIR/a7c2_native" \
+            -c "$MODULE_DIR/a7c2_native/$native_src" -o "$obj"
+        OBJECTS+=("$obj")
+    done
+fi
+
 "$CC" -shared -nostdlib -Wl,-soname,pilot_menu_ui.so \
     -Wl,--no-undefined -Wl,--no-as-needed -Wl,--build-id=none \
-    "${LIB_FLAGS[@]}" -o "$OUT" "$TMP/menu_ui.o" \
+    "${LIB_FLAGS[@]}" -o "$OUT" "${OBJECTS[@]}" \
     -l:libpthread.so.0 -l:libdl.so.2 -l:libc.so.6 -lgcc
 
 # --- sanity checks ----------------------------------------------------------
