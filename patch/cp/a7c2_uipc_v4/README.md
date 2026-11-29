@@ -91,3 +91,27 @@ python patch/on_camera.py --cp-restore  # 还原
   cave 全零、`branch.bin` 编码），**没有在相机上跑过**。
 - `STATUS_VA 0x00C64180` 是补丁自己写的状态页（`'PTCH'` 魔数），
   `cp_uipc_probe_v4_locked()` 用 `SELF_END` 发 size=0 探测帧来区分 v4 固件。
+
+## 追加：开机单页重映射（形态 1，当前 spec）
+
+CP 头表把 `0xC30000..0x10C6B84` 标成 `readonly_data`，引导区建表时用
+`r3=0xD` 映射，L2 small-page 描述符为 `0x63F`（bit0 XN=1）。原 cave
+`0xC63EA4` 正落在这段里，**不重映射则第一次 `B.W` 就取指异常**，和跨页无关。
+
+当前 spec 增加了两处引导期补丁，只放开 cave 覆盖的两页：
+
+| id | 文件偏移 | 改动 |
+| --- | --- | --- |
+| `boot-remap-hook` | `0x000004F4` | `ldr r2,[r4,#0x13c]` → `bl 0xC65E00` |
+| `boot-remap-stub` | `0x00B5DE00` | 52 B ARM stub，调原建表函数 `0x108768` 把 `VA 0xC63000..0xC65000` 以 `r3=0xF` 重映射 |
+
+stub 位于 cave 零区尾部、handler 之后；全局唯一的 `bl 0x108070`
+（MMU 使能）在 `0x108728`，所以 stub 在 MMU 开启前执行，无需 TLB 同步。
+stub 保存 caller-saved 寄存器，从原 `[sp,#0xc]` 读当前 PA-base 选择值，
+调用建表函数后恢复寄存器、补回被替换的 `ldr`，再返回原流程。
+
+完整 spec：`work/a7c2_cp_patch_safe.json`，已同步到
+`Pilot/patch.a7c2.json` 的 `cp.patch`；补丁后 SHA-256
+`ef9b208441e8ee6858051a52bff9c6a13d4fafd1b35699f7939473a4cc4a6046`。
+构建脚本：`work/build_a7c2_cp_patch_safe.py`；汇编码在
+`tmp/bootremap_hook.S` / `tmp/bootremap_stub.S`。仍未实机验证。
