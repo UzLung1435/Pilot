@@ -13,9 +13,20 @@ from pilot_tool.spec import hex_bytes, integer, validate_spec
 
 CP_PATH = "/tmp/jiritsu/../../cp/cpapp-b.bin"
 STAGING = ("libJit.so", "cpdelta-staged.so", "cpdelta.mode", "cp.delta", "cpdelta.result")
-WRITER = Path(__file__).with_name("cpdelta.so")
-WRITER_HASH = "365210a7664b71d819082a80a21a0a7c5610e422c254de22c93d38c133feab7b"
+WRITERS = {
+    "a6700": (Path(__file__).with_name("cpdelta.so"),
+              "365210a7664b71d819082a80a21a0a7c5610e422c254de22c93d38c133feab7b"),
+    "a7c2": (Path(__file__).with_name("cpdelta_a7c2.so"),
+             "b06134958acc083c8185d62f93536a8c42c6d11fa53392092e5fd748b6f51b5a"),
+}
 DELTA_SIZE = 9536
+
+
+def writer_for(spec):
+    model = spec["target"].get("model", "")
+    if "7CM2" in model or "A7 C II" in model:
+        return WRITERS["a7c2"]
+    return WRITERS["a6700"]
 
 
 def digest(data):
@@ -72,7 +83,20 @@ def stage(session, name, data):
         raise RuntimeError(f"staging readback failed: {name}")
 
 
+def clean(session):
+    removed = []
+    for name in STAGING:
+        if session.read(name, missing=True) is not None:
+            session.select("/tmp/jiritsu/" + name)
+            session.jiritsu(18, b"\0\xff", missing=True)
+            removed.append(name)
+    print("CP staging removed: " + (", ".join(removed) if removed else "none"))
+
+
 def run(session, spec, action, state_dir):
+    if action == "clean":
+        clean(session)
+        return
     image = session.read_path(CP_PATH)
     current = state(image, spec)
     print(f"CP image: {current} sha256={digest(image)}")
@@ -86,9 +110,10 @@ def run(session, spec, action, state_dir):
     for name in STAGING:
         if session.read(name, missing=True) is not None:
             raise RuntimeError(f"staging file already exists: {name}")
-    writer = WRITER.read_bytes()
-    if digest(writer) != WRITER_HASH:
-        raise RuntimeError("CP writer hash mismatch")
+    writer_path, writer_hash = writer_for(spec)
+    writer = writer_path.read_bytes()
+    if digest(writer) != writer_hash:
+        raise RuntimeError(f"CP writer hash mismatch: {writer_path.name}")
     state_dir.mkdir(parents=True, exist_ok=True)
     backup = state_dir / ("cpapp-b-" + time.strftime("%Y%m%d-%H%M%S") + "-" + digest(image)[:12] + ".bin")
     with backup.open("xb") as f:

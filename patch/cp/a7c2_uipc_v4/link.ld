@@ -12,11 +12,13 @@
  * executable mapping.  The A6700 cave (0x00C12D68) is not free on this
  * firmware, so this image needs its own.
  *
- * osal_msg_size is *not* referenced: the host side sends one entry per frame
- * (8 B header + 6 B entry header + <= 2048 B payload), so cp_patch_apply()
- * can derive the frame length from the first entry instead of asking the
- * OSAL layer.
+ * osal_msg_size is the CP-side OSAL helper (byte-identical to A6700's at
+ * 0x00BCFE2E): ldr r0,[r0,#-8] returns the real frame length, or 0xFFFFFC00
+ * for a NULL pointer. Its entry here is VA 0x00BEC28E (Thumb mark 0xBEC28F).
+ * Restoring the call lets the 20-byte size=0 probe reach classify_range(dst,0)
+ * and ACK BAD_WIDTH(7), so the host detects v4 and code writes work.
  */
+osal_msg_size    = 0x00BEC28F;
 orig_nonzero_cmd = 0x004B3B0F;
 orig_zero_cmd    = 0x004B3B17;
 orig_free_msg    = 0x004B3B31;

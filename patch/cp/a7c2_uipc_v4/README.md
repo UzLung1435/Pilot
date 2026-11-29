@@ -22,25 +22,32 @@
 | 名称 | 文件偏移 | VA | 改动 |
 | --- | --- | --- | --- |
 | `receiver-hook` | `0x003ABB0A` | `0x004B3B0A` | `30 78 18 b1` → `b0 f3 cb b1`（`b.w 0x00C63EA4`） |
-| `uipc-v4-handler` | `0x00B5BEA4` | `0x00C63EA4` | 868 字节零 → 补丁代码 |
+| `uipc-v4-handler` | `0x00B5BEA4` | `0x00C63EA4` | 884 字节零 → 补丁代码 |
 
 `0x003ABB0A` 处原本是 `ldrb r0,[r6]; cbz r0,0x4B3B16`，与 A6700 的
 `0x0039FE52` 是同一个函数形状（`cmp r0,#5` / `cmp r0,#2` 两条分支、末尾
 `movs r0,#38; blx free`）。镜像里 `30 78 18 b1` 只有这一处。
 
-`0x00C63EA4` 之后 868 字节在镜像里全零，且落在 A6700 用过的 CODE 窗口
+`0x00C63EA4` 之后 884 字节在镜像里全零，且落在 A6700 用过的 CODE 窗口
 （`0x00128000..0x011D8000`）之内；A6700 用的是 `0x00C12D68`，那一段在
 A7 C II 上不是零区。
 
-## 与 A6700 版本的两处差异
+## 与 A6700 版本的差异
 
-1. **不再调用 `osal_msg_size`**。A6700 的 hook 先查消息长度再交给处理函数，
-   A7 C II 上这个函数还没定位（A6700 是 `0x00BCFE2E`）。主机侧的 v4 发送是
-   单条目（`8 B 头 + 6 B 条目头 + ≤2048 B 数据`，`_Static_assert` 保证），
-   所以 `cp_patch_apply(msg, 0)` 走单条目模式：只解析第一条，不做长度越界。
-   A6700 的 20 字节探测帧因此改成 8 字节头。
-2. **cave 与 self 窗口全部换址**（见上表）。`pilot_cp_mem.c` 里
-   `#ifdef PILOT_MODEL_A7C2` 会切到新值。
+**cave 与 self 窗口全部换址**（见上表）。`pilot_cp_mem.c` 里
+`#ifdef PILOT_MODEL_A7C2` 会切到新值。
+
+`osal_msg_size` 已定位：它在 **CP 镜像**（不是 appFw，后者只是 `UND` 引用），
+A7 C II 上位于 VA `0x00BEC28E`（文件 `0x00AE428E`），与 A6700 的
+`0x00BCFE2E` 逐字节相同（`ldr r0,[r0,#-8]`；空指针返回 `0xFFFFFC00`）。
+hook 已恢复调用它，把真实帧长传给 `cp_patch_apply`。这样 20 字节的
+`size=0` 探测帧会走到 `classify_range(dst,0)` 并回 `BAD_WIDTH(7)`，
+主机才能判定 v4 固件、code RAM 写通道才可用。`patch_handler.c` 里的
+`length==0` 分支只作防御性保留（直接调用时兜底），正常路径不再使用。
+
+注意 hook 里用 `movw/movt r3,#0x00BEC28F` + `blx r3` 调用：link.ld 的
+绝对符号会被 GNU ld 误判为 ARM 目标、生成 `blx 0xBEC28C`（切 ARM 状态）
+导致 CP 崩溃。带 Thumb 位的寄存器 `blx` 才能正确落在 `0x00BEC28E`。
 
 ## 构建
 
@@ -50,7 +57,7 @@ bash patch/cp/a7c2_uipc_v4/build.sh
 
 用 `arm-linux-gnueabi-gcc`（Thumb，cortex-a9，freestanding），产物：
 
-- `patch.bin` 868 B —— 写到 `0x00B5BEA4`
+- `patch.bin` 884 B —— 写到 `0x00B5BEA4`
 - `branch.bin` 4 B = `b0 f3 cb b1` —— 写到 `0x003ABB0A`
 
 `branch.bin` 由 `hook_branch.S` + `branch.ld` 生成。注意 `.align 2` 会在
@@ -65,7 +72,7 @@ python patch/cp/a7c2_uipc_v4/gen_patch.py \
 
 脚本会逐字节核对 hook 处的原值、cave 是否全零、`branch.bin` 是否等于
 `b0 f3 cb b1`，然后写出 `cp.patch`（`kind=file`、`component=cpapp-b.bin`、
-`sha256=60a9de1a…`→`patched_sha256=332095f8…`）。把结果整体放进
+`sha256=60a9de1a…`→`patched_sha256=348bbbc1…`）。把结果整体放进
 `patch.a7c2.json` 的 `cp.patch` 即可。
 
 ## 刷写与回滚
@@ -112,7 +119,9 @@ stub 保存 caller-saved 寄存器，从原 `[sp,#0xc]` 读当前 PA-base 选择
 
 完整 spec：`work/a7c2_cp_patch_safe.json`，已同步到
 `Pilot/patch.a7c2.json` 的 `cp.patch`；补丁后 SHA-256
-`ef9b208441e8ee6858051a52bff9c6a13d4fafd1b35699f7939473a4cc4a6046`。
+`348bbbc1d5ba05dd6698bf58cff0be59275e5050475a622882826ff5f756b77d`（stock）；
+b14 基线 `30a59552…` 的补丁后 SHA 为 `c529c28af4fe684d971516b66d8c7adb122a69a2afd9f513ff2276dae6f9c740`，
+b24 基线 `f5a47758…` 为 `674fd8005f81bb3ca2a3112376f1f5c16db3f7e27417809f14754448403e86e3`。
 构建脚本：`work/build_a7c2_cp_patch_safe.py`；汇编码在
 `tmp/bootremap_hook.S` / `tmp/bootremap_stub.S`。仍未实机验证。
 

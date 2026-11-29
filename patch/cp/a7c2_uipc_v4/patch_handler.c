@@ -9,17 +9,13 @@
  *   msg[4..7]   = seq (non-zero)
  *   entries[]:  { uint32_t dst_addr; uint16_t size; uint8_t data[size]; }
  *
- * Two differences from the A6700 build:
+ * Like the A6700 build, the hook calls osal_msg_size() (0x00BEC28E on this
+ * firmware) and passes the real frame length in r1. The length==0 path below
+ * is kept only as a defensive fallback for a direct call.
  *
- *   1. The hook cannot ask the OSAL layer for the message length (that
- *      helper has not been located on this firmware), so it passes
- *      length = 0 and the frame length is derived from the first entry.
- *      The host side only ever sends one entry per frame, so that is exact.
- *      The buffer is wiped to the frame header instead of 20 bytes, which is
- *      enough to keep the receiver from re-processing it.
- *
- *   2. The target whitelist and the self/status slot move to the ranges of
- *      this firmware (see link.ld for the cave address).
+ * The only structural difference from A6700 is that the target whitelist and
+ * the self/status slot move to the ranges of this firmware (see link.ld for
+ * the cave address).
  *
  * Allowed target ranges (identity mapped in CP startup MMU):
  *   - Code (EXEC_MAP, AP=111 RX): 0x00128000..0x011D8000, excluding self

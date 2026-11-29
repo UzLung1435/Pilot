@@ -6,10 +6,10 @@
  * at 0x004B3B0A.  r6 is the incoming OSAL message (its first byte is the
  * command / uipc payload), r5 is the caller's context.
  *
- * Differences from the A6700 hook:
- *   - no osal_msg_size(): the frame is a single entry, so r1 = 0 tells
- *     cp_patch_apply() to derive the length from the entry header.
- *   - the "not for us" targets are this firmware's own addresses.
+ * Like the A6700 hook: osal_msg_size() supplies the real frame length so the
+ * 20-byte size=0 probe reaches classify_range(dst,0) and ACKs BAD_WIDTH(7),
+ * which lets the host detect v4. The "not for us" targets are this firmware's
+ * own addresses.
  */
 .syntax unified
 .cpu cortex-a9
@@ -29,7 +29,14 @@ cp_receiver_hook:
     b.w     orig_zero_cmd
 .Lpatch:
     mov     r0, r6
-    movs    r1, #0
+    /* Call Thumb osal_msg_size() at 0x00BEC28E via blx r3 with the Thumb bit
+     * set (0x00BEC28F). A linker-generated `bl <absolute symbol>` would emit
+     * `blx 0xBEC28C` instead (ARM state, bit 0 cleared) and crash the CP. */
+    movw    r3, #0xc28f
+    movt    r3, #0x00be
+    blx     r3
+    mov     r1, r0
+    mov     r0, r6
     bl      cp_patch_apply
     b.w     orig_free_msg
 .size cp_receiver_hook, .-cp_receiver_hook

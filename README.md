@@ -140,10 +140,19 @@ PILOT_MODEL=a7c2 PILOT_SYSROOT=/path/to/a7c2-2.01/sysroot \
 
 [菜单模块使用说明](modules/menu_ui/README.md)：在相机菜单中查看 Pilot 版本和模块列表。[下载 MenuUI v0.1.0](https://github.com/Himpq/Pilot/releases/tag/menu-ui-v0.1.0)。
 
+**仅a6700可用**
+
 ## 6K
 
 [6K 模块使用说明](modules/6k/README.md)：将 4K HS 24p 替换为 5760×3240／23.976p 录制。[下载 6K v0.1.0](https://github.com/Himpq/Pilot/releases/tag/6k-v0.1.0)。
 
+**仅a6700可用**
+
+## A7 C II Open Gate
+
+[A7 C II Open Gate 模块说明](modules/a7c2_open_gate/README.md)：在 ILCE-7CM2 2.01 上把 4K/5.7K 录像改成全幅 3:2（3840×2560 / 5760×3840），开机时应用，冷启动恢复。数据表由 PC 测试套件 `a7cii-open-gate-test` 自动生成，含 NTSC/PAL 与后屏 3:2；**尚未实机验证**（C2 预览循环未包含）。
+
 ## Pilot Canvas
 
-[画布与实时波形模块使用说明](modules/pilot_canvas/README.md)：在 Live View 上叠加 RGB Parade、亮度/RGB 波形与直方图，按 `DISP` 切入 Pilot 虚拟显示页，并向其他模块导出批量矩形/折线/OSD 文本与多槽位文本接口。A6700 2.00 为完整实现；A7 C II 2.01 为自建渲染层后端，已支持网格、波形占位、触摸拖动与双击切页，OPD 实时数据待实机验证。
+[画布与实时波形模块使用说明](modules/pilot_canvas/README.md)：在 Live View 上叠加 RGB Parade、亮度/RGB 波形与直方图，按 `DISP` 切入 Pilot 虚拟显示页，并向其他模块导出批量矩形/折线/OSD 文本与多槽位文本接口。A6700 2.00 为完整实现；A7 C II 2.01 为自建渲染层后端，已支持网格、波形占位、触摸拖动与双击切页。
+A7 C II 2.01 操作逻辑为长按并左右滑为放大缩小，双击切换屏幕。

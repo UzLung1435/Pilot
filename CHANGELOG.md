@@ -1,41 +1,36 @@
 # 更新记录
 
 ## 未发布
-### A7 C II 画布：跟随 LCD/EVF 切换，默认尺寸与布局持久化
+### A7 C II 画布：显示输出检测（默认不重建），默认尺寸与布局持久化
 
-- **跟随显示输出**：`Layer` 内部的 `gfxeng::Node` 在 `createLayer()` 时把当前
-  display id（`libObj` `Node` 构造 `0x16CD1C` 写到 `node+0xD0`）和当时的 framebuffer
-  裁剪固化下来，切换 LCD/EVF 后没有任何东西重指它，所以切到 EVF 后 canvas 会留在
-  EVF，只有按 `DISP` 让固件重建屏幕才回来。检测改为**纯读模型字**：`get_active_display()`
-  （A7 C II 2.01 `sub_25FB690`）实际读的是三个 BSS 字（`0x7E68A88`
-  display_output、`0x7E73158` finder/monitor、`0x7E68A20` monitor disp mode），
-  它们的 getter 都只有一条 `return &dword`，所以模块直接 `volatile` 读这三个字，
-  约 100 ms 一次；任一变化就隐藏旧层并重建 layer + widget（两个 16 KiB widget
-  槽交替，旧层不销毁），再重新 bind canvas 并恢复位置/缩放。日志为
-  `model out=… fm=… mon=… node=…`（首帧与每次变化），重建时另打
-  `reattached out=…`。实测 `out` 在 LCD/EVF 之间 0↔1 翻转，信号正确；但只重建层无法
-  把画布带到新输出，所以重建后再调 `WidgetSystem::notifyDraw()`（导出符号）请求整帧
-  重绘。**不走 `open_screen` 强制重建 presenter**：`presenter_controller_manager::open_screen`
-  里的 assert 走 `lib::assert::notify_model_system_error()`（`sub_35AA4B4`，`__noreturn`
-  的 `_assert_fail`），参数不满足即终止相机，风险不可接受。
-  三个被实测否掉的信号：`getFramebufferWidth/Height` 在 LCD 与 EVF 上都是 640×480
-  （从未变化）；原厂层 `node+0xD0` 全程为 0（不是输出 id）；`model::get_active_display()`
-  语义正确，但从模块线程以 2 Hz 轮询会让机身自己的 LCD/EVF 切换失效
-  （module.log 只剩一行 `output=1`、之后再无变化），因此完全不调用。
+- **显示输出检测**：`get_active_display()`（A7 C II 2.01 `sub_25FB690`）实际读三个
+  BSS 字（`0x7E68A88` display_output、`0x7E73158` finder/monitor、`0x7E68A20`
+  monitor disp mode），它们的 getter 都只有一条 `return &dword`。模块改为直接
+  `volatile` 读这三个字，约 100 ms 一次，零调用、零锁、零副作用。实测 LCD↔EVF 时
+  `out` 在 0/1 之间翻转（`fm`/`mon` 恒 0，原厂层 `node+0xD0` 恒 0，后两者不能用）。
+  日志：`model out=… fm=… mon=… node=…`。
+- **默认不再重建层**：切换时只对已有层重新 `setActive(true)`（零分配）。原因是
+  每次切换都 `createLayer` + `new Widget` 会累积（实测层 id 从 `…a16c` 递增到
+  `…a173`），**连续快速切换 LCD/EVF 会导致相机重启**。旧层没有公开析构函数，
+  隐藏后仍在引擎里，所以“重建”这条路既不能让画布跟随新输出，又会累积资源。
+- **可选实验开关** `PILOT_EXTRA_CFLAGS=-DPILOT_A7C2_REBUILD_ON_SWITCH`：恢复
+  “每次切换重建层 + widget”的旧行为，仅供对照，快速切换时仍有重启风险。
+- **两条被实测否决/禁止的路**：`WidgetSystem::notifyDraw()` 不能从模块 worker
+  线程调用（v10 因此在快速切换时重启）；`presenter_controller_manager::open_screen`
+  的 assert 走 `lib::assert::notify_model_system_error()`（`sub_35AA4B4`，
+  `__noreturn` 的 `_assert_fail`），参数不满足会直接终止相机，不能用来“模拟 DISP”。
+- **模块日志每次开机重写**：框架的 `module.log` 只追加，长期使用会无限增长；worker
+  启动时先用空串 `file->write("module.log", "")` 覆盖（框架把它实现为
+  `pilot_fsys_write_new_file`），所以每次开机都从空日志开始，`layout saved` 之类的
+  高频行也不会再累积。
 - **默认尺寸与位置**：从 600×300 @ (0,0) 改为 300×150 @ (312,281)（50% 缩放，
   即实机最后调整的结果）。
 - **布局持久化**：拖动或缩放结束时把 `x` / `y` / `scale` 写入
   `/pilot/modules/pilot_canvas/layout.cfg`（与 A6700 后端同一个文件与键值格式，
-  另加 `scale`），启动时读取；文件不存在时用上面的默认值。只在值真正变化时写卡
-  （一次拖动会连发多个 press/release）。
-- 诊断构建：`PILOT_EXTRA_CFLAGS=-DPILOT_A7C2_NO_DISPLAY_REBUILD` 关闭重建、
-  `-DPILOT_A7C2_NO_SCREEN_HOOK` 关闭 `open_screen` 钩子。这两个开关此前会因
-  `-Werror=unused-function` 构建失败（`CANVAS_noscreen.so` 与 `CANVAS.so` 字节
-  相同即由此而来），已给诊断专用函数补 `unused` 属性。
+  另加 `scale`），启动时读取；文件不存在时用上面的默认值。只在值真正变化时写卡。
 
-技术验证：`PILOT_MODEL=a7c2` 构建默认版 76,984 B（sha256 `74021d78…`）、
-`PILOT_A7C2_NO_DISPLAY_REBUILD` 76,616 B（`6cfe45ec…`）、
-`PILOT_A7C2_NO_SCREEN_HOOK` 76,248 B（`a8b0752d…`），三者仅依赖 `GLIBC_2.17`；
+技术验证：`PILOT_MODEL=a7c2` 构建默认版 76,704 B（sha256 `f1ce7949…`）、
+`PILOT_A7C2_REBUILD_ON_SWITCH` 76,912 B（`0b712b9f…`），两者仅依赖 `GLIBC_2.17`；
 A6700 变体不受影响（`a7c2_host.c` 不在其源文件列表里）。### A7 C II 画布：长按上下滑缩放
 
 画布默认 600×300 在 A7 C II 的取景器上偏大，加了缩放：按住不动 500 ms 后

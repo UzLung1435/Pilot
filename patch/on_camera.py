@@ -708,13 +708,14 @@ def main() -> int:
     group.add_argument("--cp-check", action="store_true", help="check configured CP patch")
     group.add_argument("--cp-install", action="store_true", help="install configured CP patch")
     group.add_argument("--cp-restore", action="store_true", help="restore configured CP patch")
+    group.add_argument("--cp-clean", action="store_true", help="remove recognized CP flash staging files")
     parser.add_argument("--yes", action="store_true", help="required for write operations")
     parser.add_argument("--force", action="store_true", help="allow AP install/restore when patch windows differ from expected")
     parser.add_argument("--output-dir", type=Path, help="new directory for the AP preparation")
     add_path_arguments(parser)
     args = parser.parse_args()
 
-    if (args.install or args.restore or args.update_pilot or args.cp_install or args.cp_restore) and not args.yes:
+    if (args.install or args.restore or args.update_pilot or args.cp_install or args.cp_restore or args.cp_clean) and not args.yes:
         parser.error("write operations require --yes")
     paths = resolve_paths(args, REPO_ROOT)
     global MAP_PATH, PILOT_DSO_PATH, FLASH_MODULE_PATH, STATE_DIR
@@ -749,11 +750,13 @@ def main() -> int:
         if not result["already_installed"]:
             print("Review preflight-report.json before choosing whether to install.")
         return 0
-    if args.cp_check or args.cp_install or args.cp_restore:
+    if args.cp_check or args.cp_install or args.cp_restore or args.cp_clean:
         import cp_flash
         spec = cp_flash.load_config(MAP_PATH)
         cr = load_transport(paths.transport_root)
-        action = "install" if args.cp_install else "restore" if args.cp_restore else "check"
+        action = ("install" if args.cp_install else
+                  "restore" if args.cp_restore else
+                  "clean" if args.cp_clean else "check")
         with cr.Session(skip_hasp=True) as session:
             cp_flash.run(session, spec, action, STATE_DIR / "cp-backups")
         return 0

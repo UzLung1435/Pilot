@@ -1,0 +1,167 @@
+# A7 C II Open Gate（Pilot 模块）
+
+把 PC 工具 `a7cii-open-gate-test`（同工作区的开放测试套件）的六步临时内存补丁做成 Pilot 模块：
+**开机时在 appFw 里直接应用，不需要 USB，也不需要服务模式。** 相机内存里生效，冷启动（电池取出 10 秒）即恢复原厂。
+
+> **还没有在 A7 C II 真机上跑过。** 本模块的移植对象本身也标注 UNTESTED；
+> 下面的「未验证项」逐条列出了哪些通道有实机证据、哪些只看过离线数据。
+
+适用机型：**Sony ILCE-7CM2（A7 C II）固件 2.01**。其他机身、其他固件都会被前置检查拒绝（不写任何字节）。
+
+## 功能
+
+| 模式 | 文件 | 帧率 | 说明 |
+|---|---|---|---|
+| `4k`（默认） | 3840×2560 3:2 | 24p（NTSC）／25p（PAL，XAVC S 4K） | XAVC HS 4K 或 XAVC S 4K；MP4 头（tkhd/stsd/PROF）写真实尺寸 |
+| `57k` | 5760×3840 3:2 | 24p／25p | XAVC HS 4K；100M 档约 300 Mbps；只能 I/P 帧；机内不回放 |
+
+- 后屏在录像时按 3:2 显示整幅，对焦框按整幅计算（`lcdfill_c2_v2`）。
+- 文件本身不做变形；变形预览由 PC 工具的可选 C2 循环提供，**本模块不含**（见下）。
+- Sony 自己的 XML（NonRealTimeMeta）仍写 3840×2160 / 16:9，这一点与 PC 工具相同。
+
+## 与 PC 工具的步骤对照
+
+PC 工具（`open_gate_apply_c2.py`）一步一个 level；本模块在开机时按同样顺序只跑一遍：
+
+| 步骤 | PC level | 设计 | 写到哪里 | 本模块 |
+|---|---|---|---|---|
+| 1 DMM | 13 | `dmmwb4688_c2_v1` | CP RAM（`/dev/pcidma`） | `step=1 dmm` |
+| 2 sensor | 5 | `ogsq_c2_v1` / `ogsq880_c2_v1`（PAL） | CP 代码/只读窗口（UIPC v4） | `step=2 sensor` |
+| 2b 存储记录 | 5 | 同上，运行时定位 mode 0x8c0/0x880 的 0x170 记录 | CP RAM | `step=2`（含记录） |
+| 3 输出尺寸 | 16 | `outsz2560_c2_v1` / `og57cp_c2_v3` | CP RAM | `step=3 output` |
+| 4 编码器 | 19 | `ogfile2560_hs_s_c2_v2` / `ogfile57r300m1_c2_v4` | `libmpr.so`（AP 进程内）+ `av-cam.bin`（物理 0x401000000） | `step=4 encoder` |
+| 5 后屏 3:2 | 16 | `lcdfill_c2_v2` | CP 代码/只读窗口 | `step=5 lcd` |
+| — C2 循环 | 19 | `lcdcycle_c2_v1` | appFw `.rela.dyn` 洞穴 + 调用点 | **不含** |
+| — 5.7K sensor | 5 | `og57n_c2_v1` / `og57n880_c2_v1` | 同步骤 2 | `mode=57k` |
+
+**前置检查（precheck）**：先把全部站点、guard、DMM 记录/父记录、存储记录读一遍，任何一处不是 2.01 原厂字节
+（或已经是目标字节）就停止，**一个字节都不写**。这与 PC 工具「每步先校验、不匹配就什么都不写」的做法一致，
+但把范围扩大到全部步骤——NTSC/PAL 选错、固件不同、DMM 已被使用，都不会留下半套状态。
+
+## 通道
+
+| 目标 | 通道 | 依据 |
+|---|---|---|
+| `libmpr.so` | `/proc/self/maps` 找映射基址，`mprotect` 后写，代码页清指令缓存 | AP 侧，与 A6700 的同类模块一致 |
+| `av-cam.bin` | `/dev/mem` 打开物理 `0x401000000`，mmap 写 + dcache clean + `pread` 回读 | `build_c2_write.sh` 注释：`memrsv=0x01000000@0x401000000:ex` |
+| CP 代码/只读窗口 `0x00128000..0x011D8000` | `PilotApi.cp_mem->patch`（UIPC v4 逐字/批量） | `patch/pilot_cp_mem.c`；A7C II 的 CP 补丁尚未实机验证 |
+| CP 数据（`>= 0x01000000`） | `PilotApi.cp_mem->patch`（`/dev/pcidma`） | 同一文件；`0x1a531c8` 的读写已在 A7C II 实机被单独验证过 |
+| 存储记录 | CP 指针链：`0x018aeb8c` → 控制对象 `+0x684` → 表对象 `+4/+8/+0x10` → 模式 id 表 → `base + index*0x170` | `build_c2_write.sh` 的 `IMAGER=0x18aeb8c`、`CTRL_DRVPARAM=0x684`、`REC=0x170` |
+
+## 安装
+
+1. 构建 `pilot_a7c2_open_gate.so`（见下）并放到 SD 卡 `/pilot/`。
+2. 在 `/pilot/modules.txt` 的 `modules` 数组里加入 `pilot_a7c2_open_gate.so`，
+
+   ```json
+   {
+     "modules": ["pilot_a7c2_open_gate.so"]
+   }
+   ```
+
+3. 可选：在 `/pilot/modules/pilot_a7c2_open_gate/config.txt` 写配置（JSON）。没有这个文件时默认 `4k`、`ntsc`、后屏步骤开启：
+
+   ```json
+   {
+     "mode": "4k",
+     "family": "ntsc",
+     "lcd": true,
+     "settle_ms": 2000,
+     "retries": 20,
+     "retry_ms": 500
+   }
+   ```
+
+   - `mode`：`4k`、`57k`、`off`（`off` 时什么都不写，可用来临时停用而不删模块）。
+   - `family`：`ntsc` 或 `pal`，必须与相机菜单 `Area/Date > NTSC/PAL Selector` 一致。
+   - `lcd`：后屏 3:2 与对焦框（PC 工具的 `--no-lcd32` 对应 `false`）。
+   - `settle_ms`：模块加载后等待 appFw/CP 就绪的时间；`retries`/`retry_ms`：CP 探测重试。
+
+4. 完整断电重启（换卡后重新冷启动），把 Still/Movie/S&Q 拨到 **STILLS**。
+5. 菜单里设置：文件格式 **XAVC HS 4K** 或 **XAVC S 4K**、帧率 **24p**（PAL：**25p + XAVC S 4K**）、
+   全画幅（APS-C/Super 35 关）、不是 S&Q。`57k` 模式只支持 XAVC HS 4K。
+6. 切到 movie，录像。后屏应显示整幅 3:2。
+
+> 应用之后只按上面的格式和帧率录。切换别的 4K 格式/帧率、HD、S&Q 或 APS-C 都未做配置，
+> 相机可能不响应，需要冷启动。5.7K 文件不在机内回放；100M 档实际约 300 Mbps，卡要够快（V60/V90）。
+
+## 日志与状态
+
+- `/pilot/log.txt` 里有 `A7C2_OPEN_GATE ...` 开头的行；模块自己的日志同样写入
+  `/pilot/modules/pilot_a7c2_open_gate/module.log`（由框架决定）。
+- 模块目录下的 `state.txt` 记录最近一次结果：`result=applied` / `failed` / `off`。
+
+一次成功的日志形如：
+
+```text
+A7C2_OPEN_GATE config mode=4k family=ntsc lcd=1 settle_ms=2000 retries=20/500ms
+A7C2_OPEN_GATE start mode=4k family=ntsc lcd=1 libmpr=mapped
+A7C2_OPEN_GATE state=4k-ntsc
+A7C2_OPEN_GATE precheck ok: stock bytes match, no write yet
+A7C2_OPEN_GATE step=1 dmm applied=4 skipped=0
+A7C2_OPEN_GATE step=2 sensor applied=14 skipped=0 (with stored record)
+A7C2_OPEN_GATE step=3 output applied=1 skipped=0
+A7C2_OPEN_GATE step=4 encoder applied=107 skipped=0
+A7C2_OPEN_GATE step=5 lcd applied=7 skipped=0
+A7C2_OPEN_GATE ALL STEPS IN PLACE (3840x2560, NTSC): record 4K 24p/25p, full frame. A cold boot restores the camera.
+```
+
+如果失败，日志会停在第一个失败步骤并给出地址/原因，例如
+`precheck FAILED: site: CP read 0x... rc=...`、`dmm: record ...`、`libmpr offset 0x... holds neither stock nor patch bytes`。
+**precheck 阶段失败时不会有任何写入**；应用阶段失败时，当前步骤已写的内容会尽量写回（与 PC 工具的回滚一致），之前成功的步骤保留。冷启动即可恢复。
+
+## 未验证项（实话）
+
+1. **UIPC v4 写 A7 C II 的 CP 代码窗口没有实机验证**（Pilot 的 A7C II CP 补丁「三项前提未确证」）。
+   open gate 的 sensor/后屏/部分输出站点都落在这个窗口里，所以这是本模块最大的未知数。
+2. **`/dev/pcidma` 读写**：A7C II 上已有 `0x1a531c8` 单点读写的实机记录，但 DMM（`0x2582xxx`）等其余数据地址没有。
+3. **`libmpr.so` 是否映射在 appFw 进程里**：PC 工具在服务进程的 `/proc/self/maps` 里找到它；
+   A6700 的同类模块在 appFw 里找到了。A7 C II 未确认。找不到时模块会在 precheck 停下（不改任何 CP/AV 字节），日志写 `libmpr.so is not mapped`。
+4. **`av-cam.bin` 是否仍是 LIRO 内存里的那一份**：PC 工具写入前也读回一遍；本模块同样回读，但不判断 AV 是否已经装载了新映像。
+5. **不检查 DMM 的 busy keys**（PC 的 level 13 会确认没有从旧记录派生出的 unit）。本模块只校验站点、记录和父记录，
+   因此**必须在冷启动后、进入 movie 之前应用**；Pilot 模块正好在开机早期加载，但热加载/重启场景不保证。
+6. **C2 预览循环不包含**：`lcdcycle_c2_v1` 要改写 appFw 的 `.rela.dyn` 洞穴并挂两个调用点，
+   属于「盲写代码 + 精确触发」的另一块工作，v1 不做。需要 1.33×/1.6× 预览时请仍用 PC 工具。
+7. **PAL 不会自动检测**：`family` 由配置决定；选错时 precheck 会停（存储记录的 mode id 或站点字节不匹配）。
+
+## 构建
+
+```sh
+# 在相机 sysroot 下交叉编译（与框架 DSO 相同的 glibc 2.25 约束）
+PILOT_SYSROOT=../work/pilot-a7c2/sysroot bash build.sh
+```
+
+产物：`Pilot/build/pilot_a7c2_open_gate.so`（约 135 KiB）。构建脚本会检查：
+
+- AArch64、无 TEXTREL、`pilot_module_init` 与 `pilot_module_model_a7c2` **都导出**；
+- 没有 `__isoc23_*`（相机 glibc 2.25 没有这些符号）；
+- 动态符号版本 ≤ `GLIBC_2.17`。
+
+## 数据来源与再生成
+
+`a7c2_open_gate_tables.h` 是从 PC 工具的 `expected_*.h` 头**自动生成**的，头文件里的 stock/patch 字节
+就是 PC 工具写库携带的字节（在 `helper_c2/gen_c2_write.py` 里逐字节对照过 2.01 镜像）。重新生成：
+
+```sh
+python3 tools/gen_a7c2_tables.py --check   # 只校验并打印统计
+python3 tools/gen_a7c2_tables.py           # 重写 a7c2_open_gate_tables.h
+```
+
+生成器会拒绝：站点重叠、CP 地址不能由 Pilot 路由、站点超过 4096 字节、stock 与 patch 相同、
+缺失的设计/头文件。表头注释里记录每个来源头文件的 SHA-256。
+
+## 测试
+
+```sh
+bash tests/run_host_test.sh
+```
+
+host 测试用普通内存模拟 CP、`av-cam.bin` 与 `libmpr.so`，跑完整模块逻辑（线程、precheck、五步、
+存储记录指针链、幂等、PAL/NTSC 不匹配、被改动的 stock、DMM 已使用、缺少 libmpr、`mode=off`、
+`lcd=false`）。它不能替代实机验证，但能证明数据表、顺序与「失败时不写」的行为。
+
+## 停用
+
+- 临时：`config.txt` 里 `"mode": "off"`，重开相机。
+- 永久：从 `/pilot/modules.txt` 移除 `pilot_a7c2_open_gate.so`，冷启动。
+- 任何异常：取出电池 10 秒。**不要**在应用状态下切换格式/帧率/裁切模式。

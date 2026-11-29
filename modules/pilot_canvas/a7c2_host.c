@@ -69,6 +69,16 @@ static void host_mirror(const char *fmt, ...)
 
 #define hlog(...) do { mlogf(__VA_ARGS__); host_mirror(__VA_ARGS__); } while (0)
 
+/* The framework's module log only appends, so a long-lived module.log grows
+   without bound.  file->write is a create/overwrite (pilot_fsys_write_new_file),
+   so one empty write at startup starts every boot with a fresh log. */
+static void host_log_rotate(void)
+{
+    if (g_api == NULL || g_api->file == NULL || g_api->file->write == NULL)
+        return;
+    (void)g_api->file->write(g_api->file, "module.log", "");
+}
+
 /* Defined in canvas_core.c but absent from pilot_canvas_internal.h. */
 PilotStatus pilot_canvas_commit_v1(PilotCanvas *c);
 PilotStatus pilot_canvas_bind_widget_v1(PilotCanvas *c, void *widget);
@@ -924,6 +934,7 @@ static void __attribute__((unused)) host_reattach(void)
         host_apply_scale();
         host_place_widget(g_widget_x, g_widget_y);
     }
+
     hlog("HOST a7c2: reattached out=%d layer=%p widget=%p", g_out_seen,
          g_host_layer, host_widget());
 }
@@ -970,13 +981,20 @@ static void __attribute__((unused)) host_track_display(void)
     g_fm_seen = fm;
     g_mon_seen = mon;
     g_node_seen = node;
+    /* Re-assert visibility on the layer we already own: no allocation, no new
+       widget, nothing to accumulate -- safe to do on every switch. */
+    host_layer_configure(g_host_layer, 1);
+    hlog("HOST a7c2: layer reactivated layer=%p", g_host_layer);
+#ifdef PILOT_A7C2_REBUILD_ON_SWITCH
     host_reattach();
+#endif
 }
 void pilot_canvas_a7c2_host_run(void)
 {
     PilotCanvas *c;
     int tick = 0;
 
+    host_log_rotate();
     hlog("HOST a7c2: start");
     host_config_load();
     host_probe_cp();
@@ -997,6 +1015,7 @@ void pilot_canvas_a7c2_host_run(void)
 #else
     host_install_screen_hooks();
 #endif
+
 
     c = pilot_canvas_create_v1(HOST_W, HOST_H, PILOT_CANVAS_BACKEND_RECT);
     if (c == NULL) {

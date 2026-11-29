@@ -1,0 +1,5 @@
+{
+  "modules": [
+    "pilot_a7c2_open_gate.so"
+  ]
+}

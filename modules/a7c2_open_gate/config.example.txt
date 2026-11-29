@@ -1,0 +1,8 @@
+{
+  "mode": "4k",
+  "family": "ntsc",
+  "lcd": true,
+  "settle_ms": 2000,
+  "retries": 20,
+  "retry_ms": 500
+}
