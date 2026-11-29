@@ -86,6 +86,8 @@ int a7c2_scope_gamma(void);
 void a7c2_scope_cycle_gamma(void);
 int a7c2_scope_wb_calib(void);
 void a7c2_scope_cycle_wb(void);
+void a7c2_scope_set_scale(int q8);
+int a7c2_scope_scale(void);
 
 /* sub_17CCF6C 在 UI 启动时把第一个全局层指针写在这里。 */
 #define APPFW_BSS_FIRST_LAYER 0x5F66BF0ull
@@ -105,6 +107,8 @@ static uintptr_t g_host_base;
 static void *g_host_layer;
 static uint32_t g_host_layer_id;
 static unsigned char g_host_widget[16384] __attribute__((aligned(16)));
+static fn_widget_set_size g_set_size; /* resolved once, reused by the resizer */
+static void host_apply_scale(void);
 
 static int host_find_appfw(struct dl_phdr_info *info, size_t size, void *data)
 {
@@ -203,11 +207,13 @@ static int host_create_widget(void)
         return 0;
     }
 
+    g_set_size = set_size;
     memset(g_host_widget, 0, sizeof(g_host_widget));
     ctor(g_host_widget);
     set_size(g_host_widget, (float)HOST_W, (float)HOST_H);
     set_layer(g_host_widget, &g_host_layer_id);
 
+    host_apply_scale();
     hlog("HOST a7c2: widget=%p vptr=%p size=%dx%d", (void *)g_host_widget,
           *(void **)g_host_widget, HOST_W, HOST_H);
     return 1;
@@ -353,6 +359,16 @@ static int g_drag_dy;
 static int g_drag_moved;        /* any finger movement since the press */
 static unsigned int g_press_ms; /* timestamp of the press that started it */
 
+/* Long press then slide resizes the canvas instead of moving it.  The canvas
+   stays 600x300 internally so layout arithmetic is untouched; only the widget
+   size and the drawing viewport shrink. */
+#define HOST_SCALE_MIN 128
+#define HOST_SCALE_MAX 256
+#define HOST_LONGPRESS_MS 500u
+static int g_scale_q8 = HOST_SCALE_MAX;
+static int g_scale_mode;
+static int g_scale_last_y;
+
 /* Double-tap detector: two presses within 350 ms and 24 px of each other. */
 static int g_have_last_press;
 static unsigned int g_last_press_ms;
@@ -377,6 +393,17 @@ static int host_patch_mem(uintptr_t addr, const void *src, size_t len)
     return (g_api->memory_patch(addr, old, src, len) == PILOT_STATUS_OK) ? 0 : -1;
 }
 
+/* Apply the current scale factor to the widget and to the scope viewport. */
+static void host_apply_scale(void)
+{
+    int vw = HOST_W * g_scale_q8 / HOST_SCALE_MAX;
+    int vh = HOST_H * g_scale_q8 / HOST_SCALE_MAX;
+
+    if (g_set_size != NULL)
+        g_set_size(g_host_widget, (float)vw, (float)vh);
+    a7c2_scope_set_scale(g_scale_q8);
+}
+
 static void host_place_widget(int x, int y)
 {
     struct {
@@ -397,9 +424,31 @@ static void host_mouse_move(void *self, uint8_t finger, int16_t x, int16_t y,
     g_touch_has_pos = 1;
     g_touch_x = (int)x;
     g_touch_y = (int)y;
+    if (g_scale_mode) {
+        int dy = g_touch_y - g_scale_last_y;
+
+        g_scale_last_y = g_touch_y;
+        g_scale_q8 += dy * 2;
+        if (g_scale_q8 < HOST_SCALE_MIN) g_scale_q8 = HOST_SCALE_MIN;
+        if (g_scale_q8 > HOST_SCALE_MAX) g_scale_q8 = HOST_SCALE_MAX;
+        host_apply_scale();
+        return;
+    }
     if (g_drag_active) {
-        int nx = g_touch_x - g_drag_dx;
-        int ny = g_touch_y - g_drag_dy;
+        unsigned int now = msec != NULL ? *(const unsigned int *)msec : 0u;
+        int nx;
+        int ny;
+
+        /* A finger that holds still past the long-press window stops moving the
+           canvas and starts resizing it. */
+        if (!g_drag_moved && (now - g_press_ms) >= HOST_LONGPRESS_MS) {
+            g_scale_mode = 1;
+            g_scale_last_y = g_touch_y;
+            hlog("HOST a7c2: resize start (scale %d)", g_scale_q8);
+            return;
+        }
+        nx = g_touch_x - g_drag_dx;
+        ny = g_touch_y - g_drag_dy;
 
         if (nx != g_widget_x || ny != g_widget_y) {
             g_widget_x = nx;
@@ -432,8 +481,10 @@ static void host_mouse_press(void *self, uint8_t finger, uint8_t btn,
     g_last_press_y = g_touch_y;
 
     if (g_touch_has_pos &&
-        g_touch_x >= g_widget_x && g_touch_x < g_widget_x + HOST_W &&
-        g_touch_y >= g_widget_y && g_touch_y < g_widget_y + HOST_H) {
+        g_touch_x >= g_widget_x &&
+        g_touch_x < g_widget_x + HOST_W * g_scale_q8 / HOST_SCALE_MAX &&
+        g_touch_y >= g_widget_y &&
+        g_touch_y < g_widget_y + HOST_H * g_scale_q8 / HOST_SCALE_MAX) {
         if (is_double) {
             g_have_last_press = 0; /* require a fresh pair for the next cycle */
             a7c2_scope_cycle_view();
@@ -459,6 +510,13 @@ static void host_mouse_press(void *self, uint8_t finger, uint8_t btn,
 static void host_mouse_release(void *self, uint8_t finger, uint8_t btn,
                                const void *msec)
 {
+    if (g_scale_mode) {
+        g_scale_mode = 0;
+        hlog("HOST a7c2: resize end %dx%d (scale %d)",
+             HOST_W * g_scale_q8 / HOST_SCALE_MAX,
+             HOST_H * g_scale_q8 / HOST_SCALE_MAX, g_scale_q8);
+        return;
+    }
     if (g_drag_active) {
         unsigned int now = msec != NULL ? *(const unsigned int *)msec : 0u;
         unsigned int held = now - g_press_ms;

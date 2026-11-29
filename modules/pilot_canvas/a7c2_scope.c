@@ -40,6 +40,23 @@ static int g_fc_mode = FC_MODE_KEYS;
 static int g_wb_calib = 1;
 static char g_hud[48];
 
+/* Canvas scale as a Q8 factor: 256 = full size, 128 = half.  The canvas itself
+   stays 600x300 so the drawing coordinates never move; only the visible widget
+   size and the drawing area shrink, which keeps the layout arithmetic intact. */
+static int g_scale_q8 = 256;
+
+void a7c2_scope_set_scale(int q8)
+{
+    if (q8 < 128) q8 = 128;
+    if (q8 > 256) q8 = 256;
+    g_scale_q8 = q8;
+}
+
+int a7c2_scope_scale(void)
+{
+    return g_scale_q8;
+}
+
 /* Bottom-left status line drawn by the host (module name, drag offset, ...). */
 void a7c2_scope_set_hud(const char *text)
 {
@@ -130,21 +147,21 @@ void a7c2_scope_meta(char *buf, size_t cap)
 /* ---- drawing ---------------------------------------------------------- */
 static void draw_chrome(PilotCanvas *c, const char *title, const char *meta,
                         int pad_l, int pad_t, int uw, int uh,
-                        int v_divs, int show_ire_labels)
+                        int v_divs, int show_ire_labels, int vw, int vh)
 {
-    pilot_canvas_fill_rect_v1(c, 0, 0, (int)c->w, (int)c->h,
+    pilot_canvas_fill_rect_v1(c, 0, 0, vw, vh,
                               0xB806080Au, PILOT_CANVAS_BLEND_NONE);
-    pilot_canvas_fill_rect_v1(c, 0, 0, (int)c->w, 1, 0x70505860u, PILOT_CANVAS_BLEND_NONE);
-    pilot_canvas_fill_rect_v1(c, 0, (int)c->h - 1, (int)c->w, 1, 0x70505860u, PILOT_CANVAS_BLEND_NONE);
-    pilot_canvas_fill_rect_v1(c, 0, 0, 1, (int)c->h, 0x70505860u, PILOT_CANVAS_BLEND_NONE);
-    pilot_canvas_fill_rect_v1(c, (int)c->w - 1, 0, 1, (int)c->h, 0x70505860u, PILOT_CANVAS_BLEND_NONE);
+    pilot_canvas_fill_rect_v1(c, 0, 0, vw, 1, 0x70505860u, PILOT_CANVAS_BLEND_NONE);
+    pilot_canvas_fill_rect_v1(c, 0, vh - 1, vw, 1, 0x70505860u, PILOT_CANVAS_BLEND_NONE);
+    pilot_canvas_fill_rect_v1(c, 0, 0, 1, vh, 0x70505860u, PILOT_CANVAS_BLEND_NONE);
+    pilot_canvas_fill_rect_v1(c, vw - 1, 0, 1, vh, 0x70505860u, PILOT_CANVAS_BLEND_NONE);
 
     pilot_canvas_draw_osd_text_v1(c, 8, 4, 2, 0xFFFFFFFFu, 0x00000000u, title);
     int meta_len = (int)strlen(meta);
-    int meta_x = (int)c->w - 8 - meta_len * 12;
+    int meta_x = vw - 8 - meta_len * 12;
     if (meta_x < 92) meta_x = 92;
     pilot_canvas_draw_osd_text_v1(c, meta_x, 4, 2, 0xD8C0D0E0u, 0x00000000u, meta);
-    pilot_canvas_fill_rect_v1(c, 8, 22, (int)c->w - 16, 1, 0x78606870u, PILOT_CANVAS_BLEND_NONE);
+    pilot_canvas_fill_rect_v1(c, 8, 22, vw - 16, 1, 0x78606870u, PILOT_CANVAS_BLEND_NONE);
 
     for (int i = 0; i <= 4; ++i) {
         int y = pad_t + (uh * i) / 4;
@@ -279,7 +296,7 @@ static u32 fc_color_for_y(u8 y, int fc_mode)
     return 0x50B0B8C0u;
 }
 
-static void render_fc(PilotCanvas *c, const PilotOpdFrame *f)
+static void render_fc(PilotCanvas *c, const PilotOpdFrame *f, int vw, int vh)
 {
     if (g_fc_mode == FC_MODE_OFF || !f->valid)
         return;
@@ -288,9 +305,9 @@ static void render_fc(PilotCanvas *c, const PilotOpdFrame *f)
     u32 frows = (f->rows >= 2u && f->rows <= OPD_MAX_ROWS) ? f->rows : 26u;
 
     /* Scale the letterbox inset from the 640x480 A6700 layout to this canvas. */
-    int oy = (fcols >= 48u) ? ((int)c->h * 38) / 480 : 0;
-    int oh = (fcols >= 48u) ? ((int)c->h * 404) / 480 : (int)c->h;
-    int ow = (int)c->w;
+    int oy = (fcols >= 48u) ? (vh * 38) / 480 : 0;
+    int oh = (fcols >= 48u) ? (vh * 404) / 480 : vh;
+    int ow = vw;
 
     for (u32 r = 0u; r < frows; ++r) {
         int ry0 = oy + (int)((r * (u32)oh) / frows);
@@ -319,8 +336,14 @@ static void render_fc(PilotCanvas *c, const PilotOpdFrame *f)
 
 void a7c2_scope_render(PilotCanvas *c)
 {
+    int vw, vh;
+
     if (!c)
         return;
+    vw = (int)c->w * g_scale_q8 / 256;
+    vh = (int)c->h * g_scale_q8 / 256;
+    if (vw < 64) vw = 64;
+    if (vh < 48) vh = 48;
 
     PilotOpdFrame frame;
     int view, gamma;
@@ -333,15 +356,15 @@ void a7c2_scope_render(PilotCanvas *c)
     pilot_canvas_begin_batch_v1(c);
 
     if (view == SCOPE_VIEW_FC) {
-        pilot_canvas_fill_rect_v1(c, 0, 0, (int)c->w, (int)c->h,
+        pilot_canvas_fill_rect_v1(c, 0, 0, vw, vh,
                                   0xB806080Au, PILOT_CANVAS_BLEND_NONE);
-        render_fc(c, &frame);
+        render_fc(c, &frame, vw, vh);
         if (!frame.valid) {
             pilot_canvas_draw_osd_text_v1(c, 8, 4, 2, 0xFFFFFFFFu, 0x00000000u, "FALSE COLOR");
-            pilot_canvas_draw_osd_text_v1(c, 8, (int)c->h / 2, 2, 0xC8808890u, 0x00000000u, "NO OPD");
+            pilot_canvas_draw_osd_text_v1(c, 8, vh / 2, 2, 0xC8808890u, 0x00000000u, "NO OPD");
         }
         if (g_hud[0] != '\0')
-            pilot_canvas_draw_osd_text_v1(c, 4, (int)c->h - 14, 1, 0xFFC0D0E0u,
+            pilot_canvas_draw_osd_text_v1(c, 4, vh - 14, 1, 0xFFC0D0E0u,
                                           0x00000000u, g_hud);
         pilot_canvas_end_batch_v1(c);
         return;
@@ -352,8 +375,8 @@ void a7c2_scope_render(PilotCanvas *c)
     int pad_t = 28;
     int pad_r = 8;
     int pad_b = 8;
-    int uw = (int)c->w - pad_l - pad_r;
-    int uh = (int)c->h - pad_t - pad_b;
+    int uw = vw - pad_l - pad_r;
+    int uh = vh - pad_t - pad_b;
 
     char meta[32];
     if (!frame.valid)
@@ -364,7 +387,7 @@ void a7c2_scope_render(PilotCanvas *c)
 
     int v_divs = (view == SCOPE_VIEW_PARADE) ? 3 : 0;
     draw_chrome(c, k_view_titles[view % SCOPE_VIEW_COUNT], meta,
-                pad_l, pad_t, uw, uh, v_divs, show_ire);
+                pad_l, pad_t, uw, uh, v_divs, show_ire, vw, vh);
 
     if (!frame.valid) {
         pilot_canvas_draw_osd_text_v1(c, pad_l + uw / 2 - 40, pad_t + uh / 2, 2,
@@ -455,7 +478,7 @@ void a7c2_scope_render(PilotCanvas *c)
     }
 
     if (g_hud[0] != '\0')
-        pilot_canvas_draw_osd_text_v1(c, 4, (int)c->h - 14, 1, 0xFFC0D0E0u,
+        pilot_canvas_draw_osd_text_v1(c, 4, vh - 14, 1, 0xFFC0D0E0u,
                                       0x00000000u, g_hud);
 
     pilot_canvas_end_batch_v1(c);

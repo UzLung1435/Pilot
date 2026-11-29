@@ -41,7 +41,15 @@ A6700 的 `canvas_core.c` / `canvas_text.c` / `canvas_panel.c` 使用的 appFw.s
 
 A7 C II 没有可复用的 Live View widget（A6700 由 `menu_ui` 的 `pilot_lv_text_widget.inc` 递入），因此 `a7c2_host.c` 自己用 `WidgetSystem::createLayer` 建渲染层与 widget，再绑定 canvas；`a7c2_scope.c` 是 `canvas_scope_widget.c` 的渲染部分，去掉 `PilotPanel` 依赖后由宿主直接调用，五个视图与配色同 A6700 一致。详见 [`A7C2_FEASIBILITY.md`](A7C2_FEASIBILITY.md) 与 [`A7C2_CP_NOTES.md`](A7C2_CP_NOTES.md)。
 
-A7 C II 上的交互与 A6700 不同（没有 DISP 虚拟页）：**双击**画布切换视图（RGB Parade / LUMA 波形 / RGB 叠加 / 直方图 / 伪色），**长按**（>800 ms 且不移动）在 Rec.709 与 S-Log3 之间切换伽马，**拖动**移动整个画布。画布只在主界面（screen `0x343`）显示，进菜单或子屏幕自动隐藏。
+A7 C II 上的交互与 A6700 不同（没有 DISP 虚拟页）：
+
+- **双击** 画布切换视图（RGB Parade / LUMA 波形 / RGB 叠加 / 直方图 / 伪色）
+- **拖动** 移动整个画布
+- **按住不动 500 ms 后上下滑** 缩放：向上变大、向下变小，范围 50%–100%
+- **按住不动 800 ms 后直接松手**（没有滑动）在 Rec.709 与 S-Log3 之间切换伽马
+- 画布只在主界面（screen `0x343`）显示，进菜单或子屏幕自动隐藏
+
+缩放的实现要点：canvas 内部仍是 600×300，布局坐标不变；只有 widget 尺寸和绘制视口按比例缩小（`a7c2_scope_set_scale()` 的 Q8 因子），所以缩到 50% 时内容是整体等比变小而不是被裁剪。
 
 **卡上文件名必须是 8.3**：相机 `Fsys` 只认 8.3 短名，`pilot_canvas.so`（16 字符）无法打开，A7 C II 请用 `CANVAS.so`（`modules.txt` 里写 `"CANVAS.so"`，扩展名必须小写）。
 
