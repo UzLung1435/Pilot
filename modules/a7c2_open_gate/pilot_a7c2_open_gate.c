@@ -46,6 +46,7 @@ uint64_t aog_host_libmpr_base(const char *soname);
 int aog_host_avcam_open(void);
 int aog_host_avcam_read(uint32_t off, void *out, uint32_t len);
 int aog_host_avcam_write(uint32_t off, const uint8_t *bytes, uint32_t len);
+PilotStatus host_cp_patch(uint64_t addr, const void *expected, const void *replacement, size_t len);
 #endif
 
 #define AOG_LOG_PREFIX "A7C2_OPEN_GATE"
@@ -59,10 +60,21 @@ enum {
     AOG_MODE_57K = 2,
 };
 
+enum {
+    AOG_STEP_DMM = 1u << 0,
+    AOG_STEP_SENSOR = 1u << 1,
+    AOG_STEP_OUTPUT = 1u << 2,
+    AOG_STEP_ENCODER = 1u << 3,
+    AOG_STEP_LCD = 1u << 4,
+    AOG_STEP_ALL = (1u << 5) - 1u,
+};
+
 struct aog_config {
     int mode;
-    int family;      /* 0 = NTSC, 1 = PAL */
+    int family;      /* 0 = NTSC, 1 = PAL, -1 = auto */
     int lcd;
+    int only;        /* AOG_STEP_* bitmask: which steps to write (default all) */
+    int reset_first; /* rewind a previous boot's leftover patch to stock first */
     int settle_ms;
     int retries;
     int retry_ms;
@@ -113,8 +125,10 @@ static void aog_fail(struct aog_run *run, const char *fmt, ...)
 static void cfg_defaults(struct aog_config *cfg)
 {
     cfg->mode = AOG_MODE_4K;
-    cfg->family = 0;
+    cfg->family = -1; /* auto */
     cfg->lcd = 1;
+    cfg->only = AOG_STEP_ALL;
+    cfg->reset_first = 0;
     cfg->settle_ms = 2000;
     cfg->retries = 20;
     cfg->retry_ms = 500;
@@ -127,11 +141,15 @@ static const char *cfg_find(const char *text, const char *key)
 
     (void)snprintf(needle, sizeof(needle), "\"%s\"", key);
     at = strstr(text, needle);
-    if (!at)
-        return NULL;
-    at += strlen(needle);
-    at = strchr(at, ':');
-    return at ? at + 1 : NULL;
+    while (at) {
+        at += strlen(needle);
+        while (*at == ' ' || *at == '\t')
+            at++;
+        if (*at == ':')          /* a key, not a value that happens to read "lcd" */
+            return at + 1;
+        at = strstr(at, needle);
+    }
+    return NULL;
 }
 
 static int aog_atoi(const char *at, int fallback)
@@ -164,6 +182,8 @@ static int cfg_bool(const char *text, const char *key, int fallback)
 
     if (!at)
         return fallback;
+    while (*at == ' ' || *at == '\t')
+        at++;
     if (strncmp(at, "true", 4) == 0)
         return 1;
     if (strncmp(at, "false", 5) == 0)
@@ -212,21 +232,51 @@ static void cfg_load(struct aog_run *run)
         return;
     }
     cfg_str(text, "mode", mode, sizeof(mode), "4k");
-    cfg_str(text, "family", family, sizeof(family), "ntsc");
+    cfg_str(text, "family", family, sizeof(family), "auto");
     if (strcmp(mode, "off") == 0)
         run->cfg.mode = AOG_MODE_OFF;
     else if (strcmp(mode, "57k") == 0)
         run->cfg.mode = AOG_MODE_57K;
     else
         run->cfg.mode = AOG_MODE_4K;
-    run->cfg.family = (strcmp(family, "pal") == 0) ? 1 : 0;
+    if (strcmp(family, "pal") == 0)
+        run->cfg.family = 1;
+    else if (strcmp(family, "ntsc") == 0)
+        run->cfg.family = 0;
+    else
+        run->cfg.family = -1; /* auto */
     run->cfg.lcd = cfg_bool(text, "lcd", 1);
+    run->cfg.only = 0;
+    if (strstr(text, "\"only\"")) {
+        char only[64];
+
+        cfg_str(text, "only", only, sizeof(only), "all");
+        if (strstr(only, "all")) {
+            run->cfg.only = AOG_STEP_ALL;
+        } else {
+            if (strstr(only, "dmm"))
+                run->cfg.only |= AOG_STEP_DMM;
+            if (strstr(only, "sensor"))
+                run->cfg.only |= AOG_STEP_SENSOR;
+            if (strstr(only, "output"))
+                run->cfg.only |= AOG_STEP_OUTPUT;
+            if (strstr(only, "encoder"))
+                run->cfg.only |= AOG_STEP_ENCODER;
+            if (strstr(only, "lcd"))
+                run->cfg.only |= AOG_STEP_LCD;
+        }
+    } else {
+        run->cfg.only = AOG_STEP_ALL;
+    }
+    run->cfg.reset_first = cfg_bool(text, "reset_first", 0);
     run->cfg.settle_ms = cfg_int(text, "settle_ms", 2000);
     run->cfg.retries = cfg_int(text, "retries", 20);
     run->cfg.retry_ms = cfg_int(text, "retry_ms", 500);
-    aog_log(run, "%s config mode=%s family=%s lcd=%d settle_ms=%d retries=%d/%dms",
-            AOG_LOG_PREFIX, mode, run->cfg.family ? "pal" : "ntsc", run->cfg.lcd,
-            run->cfg.settle_ms, run->cfg.retries, run->cfg.retry_ms);
+    aog_log(run, "%s config mode=%s family=%s lcd=%d only=0x%x reset_first=%d settle_ms=%d retries=%d/%dms",
+            AOG_LOG_PREFIX, mode,
+            run->cfg.family < 0 ? "auto" : (run->cfg.family ? "pal" : "ntsc"), run->cfg.lcd,
+            (unsigned)run->cfg.only, run->cfg.reset_first, run->cfg.settle_ms,
+            run->cfg.retries, run->cfg.retry_ms);
 }
 
 static void cfg_write_state(struct aog_run *run, const char *result)
@@ -234,7 +284,7 @@ static void cfg_write_state(struct aog_run *run, const char *result)
     char text[256];
     char when[48];
     const char *mode = "off";
-    const char *family = run->cfg.family ? "pal" : "ntsc";
+    const char *family = run->cfg.family < 0 ? "auto" : (run->cfg.family ? "pal" : "ntsc");
 
     if (run->cfg.mode == AOG_MODE_4K)
         mode = "4k";
@@ -333,23 +383,6 @@ static int cp_read(struct aog_run *run, uint32_t addr, void *out, uint32_t len, 
     rc = run->api->cp_mem->read((uint64_t)addr, out, len);
     if (rc != PILOT_STATUS_OK) {
         aog_fail(run, "%s: CP read 0x%08x+%u rc=%d", what, addr, len, (int)rc);
-        return -1;
-    }
-    return 0;
-}
-
-static int cp_patch(struct aog_run *run, uint32_t addr, const uint8_t *stock,
-                    const uint8_t *patch, uint32_t len, const char *what)
-{
-    PilotStatus rc;
-
-    if (!run->api->cp_mem || !run->api->cp_mem->patch) {
-        aog_fail(run, "cp_mem->patch missing");
-        return -1;
-    }
-    rc = run->api->cp_mem->patch((uint64_t)addr, stock, patch, len);
-    if (rc != PILOT_STATUS_OK) {
-        aog_fail(run, "%s: CP patch 0x%08x+%u rc=%d (stock/window?)", what, addr, len, (int)rc);
         return -1;
     }
     return 0;
@@ -471,6 +504,9 @@ static int avcam_write(struct aog_run *run, uint32_t off, const uint8_t *bytes, 
 
 /* ------------------------------------------------------------- patch sets */
 
+static int cp_write_span(struct aog_run *run, uint32_t addr, const uint8_t *bytes,
+                         uint32_t len);
+
 /* Check (and in apply mode write) one site.  A site already holding the patch
  * bytes counts as skipped, as the kit's libraries do. */
 static int patch_one(struct aog_run *run, const struct aog_patch *site, int dry,
@@ -495,7 +531,7 @@ static int patch_one(struct aog_run *run, const struct aog_patch *site, int dry,
             (*applied)++;
             return 0;
         }
-        if (cp_patch(run, site->addr, stock, patch, site->len, "site") != 0)
+        if (cp_write_span(run, site->addr, patch, site->len) != 0)
             return -1;
         if (cp_read(run, site->addr, g_cp_buf, site->len, "read-back") != 0)
             return -1;
@@ -584,11 +620,10 @@ static int guard_one(struct aog_run *run, const struct aog_guard *guard, const c
 static void restore_site(struct aog_run *run, const struct aog_patch *site)
 {
     const uint8_t *stock = aog_stock + site->stock_off;
-    const uint8_t *patch = aog_patch + site->patch_off;
 
     switch (site->target) {
     case AOG_TGT_CP:
-        (void)cp_patch(run, site->addr, patch, stock, site->len, "rollback");
+        (void)cp_write_span(run, site->addr, stock, site->len);
         break;
     case AOG_TGT_LIBMPR:
         (void)libmpr_write(run, site->addr, stock, site->len, site->code, "rollback");
@@ -788,7 +823,7 @@ static int rec_apply(struct aog_run *run, const struct aog_record *rec, uint32_t
             if (at >= start && at < end)
                 buf[at - start] = patch[i];
         }
-        if (cp_patch(run, start, NULL, buf, end - start, "record: line") != 0)
+        if (cp_write_span(run, start, buf, end - start) != 0)
             goto undo;
         nwritten++;
     }
@@ -800,8 +835,8 @@ static int rec_apply(struct aog_run *run, const struct aog_record *rec, uint32_t
 undo:
     while (nwritten > 0) {
         nwritten--;
-        (void)cp_patch(run, written[nwritten].start, NULL, written[nwritten].before,
-                       written[nwritten].len, "record: rollback");
+        (void)cp_write_span(run, written[nwritten].start, written[nwritten].before,
+                            written[nwritten].len);
     }
     return -1;
 }
@@ -923,8 +958,7 @@ static int dmm_run(struct aog_run *run, const struct aog_dmm *dmm, int dry,
                 goto undo;
             if (memcmp(cur, aog_patch + site->patch_off, 4) == 0)
                 continue;
-            if (cp_patch(run, site->addr, aog_stock + site->stock_off,
-                         aog_patch + site->patch_off, 4, "dmm: word") != 0)
+            if (cp_write_span(run, site->addr, aog_patch + site->patch_off, 4) != 0)
                 goto undo;
             written[i] = 1;
             if (cp_read(run, site->addr, cur, 4, "dmm: read-back") != 0)
@@ -939,9 +973,8 @@ static int dmm_run(struct aog_run *run, const struct aog_dmm *dmm, int dry,
     undo:
         for (i = 0; i < dmm->site_count; i++) {
             if (written[i])
-                (void)cp_patch(run, dmm->sites[i].addr,
-                               aog_patch + dmm->sites[i].patch_off,
-                               aog_stock + dmm->sites[i].stock_off, 4, "dmm: rollback");
+                (void)cp_write_span(run, dmm->sites[i].addr,
+                                    aog_stock + dmm->sites[i].stock_off, 4);
         }
         (void)done;
         return -1;
@@ -978,37 +1011,241 @@ static int wait_ready(struct aog_run *run)
     return -1;
 }
 
-static int run_state(struct aog_run *run, const struct aog_state *state)
+/* The kit writes CP memory through libsencore's sen_dma_transfer (its helper
+ * readcheck.c does exactly that), not through the CP UIPC patch.  On this
+ * camera the UIPC boot remap did not take effect at run time: the first
+ * message resets the CP.  The three libsencore entry points are resolved once,
+ * after the library is confirmed mapped in this process. */
+typedef uint64_t (*aog_dmm_alloc_fn)(uint32_t size, uint32_t *handle);
+typedef uint64_t (*aog_dmm_free_fn)(uint32_t handle);
+typedef uint32_t (*aog_sen_dma_fn)(uint32_t dir, uint64_t src, uint64_t dst, uint32_t size);
+
+static aog_dmm_alloc_fn g_dmm_alloc __attribute__((unused));
+static aog_dmm_free_fn g_dmm_free __attribute__((unused));
+static aog_sen_dma_fn g_sen_dma __attribute__((unused));
+
+struct aog_dma {
+    int ready;
+    uint64_t phys;
+    uint32_t handle;
+    uint32_t lead;
+    void *map;
+    size_t map_len;
+};
+
+static struct aog_dma g_dma __attribute__((unused));
+
+static int dma_resolve(struct aog_run *run)
 {
-    uint32_t a, s;
+#ifdef AOG_HOST_TEST
+    (void)run;
+    return 0;
+#else
+    uint64_t base = aog_so_base("libsencore.so");
 
-    aog_log(run, "%s state=%s", AOG_LOG_PREFIX, state->name);
+    aog_log(run, "%s libsencore.so: %s", AOG_LOG_PREFIX, base ? "mapped" : "NOT mapped");
+    if (!base)
+        return -1;
+    g_dmm_alloc = (aog_dmm_alloc_fn)dlsym(RTLD_DEFAULT, "_Z9dmm_allocjPj");
+    g_dmm_free = (aog_dmm_free_fn)dlsym(RTLD_DEFAULT, "_Z8dmm_freej");
+    g_sen_dma = (aog_sen_dma_fn)dlsym(RTLD_DEFAULT, "sen_dma_transfer");
+    aog_log(run, "%s libsencore: dmm_alloc=%s dmm_free=%s sen_dma_transfer=%s",
+            AOG_LOG_PREFIX, g_dmm_alloc ? "found" : "missing",
+            g_dmm_free ? "found" : "missing", g_sen_dma ? "found" : "missing");
+    return (g_dmm_alloc && g_dmm_free && g_sen_dma) ? 0 : -1;
+#endif
+}
 
-    /* Everything is checked before the first byte is written: a PAL camera
-     * with an NTSC config, a different firmware or a used DMM must stop here
-     * with the memory untouched. */
+/* One 4096-byte DMA buffer, mapped into this process, reused for every write.
+ * readcheck.c allocates the same way and writes whole 64-byte lines. */
+static int __attribute__((unused)) dma_setup(struct aog_run *run)
+{
+#ifdef AOG_HOST_TEST
+    (void)run;
+    g_dma.ready = 1;
+    return 0;
+#else
+    uint64_t phys;
+    uint64_t page;
+    uint64_t lead;
+    size_t map_len;
+    void *map;
+
+    if (g_dma.ready)
+        return 0;
+    if (!g_dmm_alloc || !g_dmm_free || !g_sen_dma)
+        return -1;
+    phys = g_dmm_alloc(4096u, &g_dma.handle);
+    if (!phys) {
+        aog_fail(run, "dmm_alloc(4096) failed");
+        return -1;
+    }
+    page = phys & ~((uint64_t)PM_PAGE_SIZE - 1ULL);
+    lead = phys - page;
+    map_len = (size_t)((lead + 4096u + PM_PAGE_SIZE - 1ULL) & ~(PM_PAGE_SIZE - 1ULL));
+    if (avcam_open(run) != 0)
+        goto fail;
+    map = mmap(NULL, map_len, PROT_READ | PROT_WRITE, MAP_SHARED, run->devmem_fd, (off_t)page);
+    if (map == MAP_FAILED) {
+        aog_fail(run, "mmap of the DMA buffer 0x%llx failed errno=%d",
+                 (unsigned long long)phys, errno);
+        goto fail;
+    }
+    g_dma.phys = phys;
+    g_dma.lead = (uint32_t)lead;
+    g_dma.map = map;
+    g_dma.map_len = map_len;
+    g_dma.ready = 1;
+    aog_log(run, "%s DMA buffer phys=0x%llx lead=0x%x", AOG_LOG_PREFIX,
+            (unsigned long long)phys, g_dma.lead);
+    return 0;
+fail:
+    (void)g_dmm_free(g_dma.handle);
+    g_dma.handle = 0;
+    return -1;
+#endif
+}
+
+/* Write `len` bytes at CP `addr` the way the kit does: read the whole 64-byte
+ * lines, splice the bytes in, send the lines through sen_dma_transfer(dir=1). */
+static int cp_write_span(struct aog_run *run, uint32_t addr, const uint8_t *bytes, uint32_t len)
+{
+#ifdef AOG_HOST_TEST
+    (void)run;
+    if (!len)
+        return -1;
+    return host_cp_patch(addr, NULL, bytes, len) == PILOT_STATUS_OK ? 0 : -1;
+#else
+    uint32_t base = addr & ~63u;
+    uint32_t end = (addr + len + 63u) & ~63u;
+    uint32_t span = end - base;
+    uint8_t line[4096];
+
+    if (!len || span > sizeof(line)) {
+        aog_fail(run, "cp_write_span 0x%08x+%u does not fit one line set", addr, len);
+        return -1;
+    }
+    if (cp_read(run, base, line, span, "CP write read") != 0)
+        return -1;
+    memcpy(line + (addr - base), bytes, len);
+    if (dma_setup(run) != 0) {
+        aog_fail(run, "DMA channel is not usable (libsencore not mapped or symbols missing)");
+        return -1;
+    }
+    memcpy((uint8_t *)g_dma.map + g_dma.lead, line, span);
+    pm_dcache_clean_inval((uint8_t *)g_dma.map + g_dma.lead, span);
+    {
+        uint32_t rc = g_sen_dma(1u, g_dma.phys, base, span);
+
+        if (rc != 0u) {
+            aog_fail(run, "sen_dma_transfer(dir=1) 0x%08x+%u returned 0x%x", base, span, rc);
+            return -1;
+        }
+    }
+    return 0;
+#endif
+}
+
+/* ------------------------------------------------------------- patch sets */
+
+static int cp_patch_installed(struct aog_run *run)
+{
+    uint8_t sig[16];
+    uint32_t i;
+
+    for (i = 0; i < AOG_CP_WINDOW_COUNT; i++) {
+        const struct aog_cp_window *w = &aog_cp_windows[i];
+
+        if (cp_read(run, w->va, sig, w->len, "CP patch check") != 0) {
+            aog_fail(run, "CP patch window %s: cannot read 0x%x", w->id, w->va);
+            return -1;
+        }
+        if (memcmp(sig, w->sig, w->len) != 0) {
+            aog_fail(run, "CP patch window %s is not installed at 0x%x; re-run cp-install with "
+                          "the current patch.a7c2*.json and power-cycle the camera",
+                     w->id, w->va);
+            return -1;
+        }
+    }
+    aog_log(run, "%s CP patch windows present: %u/%u", AOG_LOG_PREFIX,
+            (unsigned)AOG_CP_WINDOW_COUNT, (unsigned)AOG_CP_WINDOW_COUNT);
+    return 0;
+}
+
+/* A warm boot (power off, battery still in) keeps part of the CP RAM: blocks
+ * this module wrote last time may still hold the patch.  Rewinding those to
+ * stock makes the memory look like a cold boot before the same five steps are
+ * written again.  Only the CP sites of the selected steps are touched. */
+static int rewind_cp_sites(struct aog_run *run, const struct aog_patch *sites, uint32_t count,
+                           uint32_t *rewound)
+{
+    uint32_t i;
+
+    for (i = 0; i < count; i++) {
+        const struct aog_patch *p = &sites[i];
+        const uint8_t *stock = aog_stock + p->stock_off;
+        const uint8_t *patch = aog_patch + p->patch_off;
+
+        if (p->target != AOG_TGT_CP)
+            continue;
+        if (cp_read(run, p->addr, g_cp_buf, p->len, "rewind") != 0)
+            return -1;
+        if (memcmp(g_cp_buf, patch, p->len) == 0) {
+            if (cp_write_span(run, p->addr, stock, p->len) != 0)
+                return -1;
+            (*rewound)++;
+        } else if (memcmp(g_cp_buf, stock, p->len) != 0) {
+            aog_fail(run, "rewind: 0x%08x holds neither stock nor patch bytes", p->addr);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int reset_state_to_stock(struct aog_run *run, const struct aog_state *state)
+{
+    uint32_t rewound = 0;
+
+    (void)snprintf(run->step, sizeof(run->step), "reset");
+    if ((run->cfg.only & AOG_STEP_SENSOR) &&
+        rewind_cp_sites(run, state->sensor->sites, state->sensor->site_count, &rewound) != 0)
+        return -1;
+    if ((run->cfg.only & AOG_STEP_OUTPUT) &&
+        rewind_cp_sites(run, state->output->sites, state->output->site_count, &rewound) != 0)
+        return -1;
+    if ((run->cfg.only & AOG_STEP_LCD) && run->cfg.lcd &&
+        rewind_cp_sites(run, state->lcd->sites, state->lcd->site_count, &rewound) != 0)
+        return -1;
+    aog_log(run, "%s reset_first: %u site(s) rewound to stock", AOG_LOG_PREFIX, rewound);
+    return 0;
+}
+
+static int precheck_state(struct aog_run *run, const struct aog_state *state)
+{
+    uint32_t applied = 0;
+    uint32_t skipped = 0;
+
     (void)snprintf(run->step, sizeof(run->step), "precheck");
-    a = s = 0;
-    if (dmm_run(run, state->dmm, 1, &a, &s) != 0)
+    if (dmm_run(run, state->dmm, 1, &applied, &skipped) != 0)
         return -1;
-    a = s = 0;
-    if (apply_sites(run, state->sensor->sites, state->sensor->site_count, 1, &a, &s) != 0)
+    if (apply_sites(run, state->sensor->sites, state->sensor->site_count, 1,
+                    &applied, &skipped) != 0)
         return -1;
-    a = s = 0;
     if (apply_guards(run, state->output->guards, state->output->guard_count, "output guard") != 0)
         return -1;
-    if (apply_sites(run, state->output->sites, state->output->site_count, 1, &a, &s) != 0)
+    if (apply_sites(run, state->output->sites, state->output->site_count, 1,
+                    &applied, &skipped) != 0)
         return -1;
-    a = s = 0;
     if (apply_guards(run, state->encoder->guards, state->encoder->guard_count, "encoder guard") != 0)
         return -1;
-    if (apply_sites(run, state->encoder->sites, state->encoder->site_count, 1, &a, &s) != 0)
+    if (apply_sites(run, state->encoder->sites, state->encoder->site_count, 1,
+                    &applied, &skipped) != 0)
         return -1;
     if (run->cfg.lcd) {
-        a = s = 0;
         if (apply_guards(run, state->lcd->guards, state->lcd->guard_count, "lcd guard") != 0)
             return -1;
-        if (apply_sites(run, state->lcd->sites, state->lcd->site_count, 1, &a, &s) != 0)
+        if (apply_sites(run, state->lcd->sites, state->lcd->site_count, 1,
+                        &applied, &skipped) != 0)
             return -1;
     }
     {
@@ -1016,59 +1253,92 @@ static int run_state(struct aog_run *run, const struct aog_state *state)
 
         if (rec_find(run, state->sensor->record, &rec_addr) != 0)
             return -1;
-        a = s = 0;
-        if (rec_apply(run, state->sensor->record, rec_addr, 1, &a, &s) != 0)
+        if (rec_apply(run, state->sensor->record, rec_addr, 1, &applied, &skipped) != 0)
             return -1;
     }
-    aog_log(run, "%s precheck ok: stock bytes match, no write yet", AOG_LOG_PREFIX);
+    aog_log(run, "%s precheck %s: stock bytes match, no write yet", AOG_LOG_PREFIX, state->name);
+    return 0;
+}
 
-    (void)snprintf(run->step, sizeof(run->step), "step1/dmm");
-    a = s = 0;
-    if (dmm_run(run, state->dmm, 0, &a, &s) != 0)
-        return -1;
-    aog_log(run, "%s step=1 dmm applied=%u skipped=%u", AOG_LOG_PREFIX, a, s);
+/* Write the five steps in the kit's order.  Each group puts its own sites back
+ * if one of them refuses; earlier groups stay, as in the kit's one-session run. */
+static int apply_state(struct aog_run *run, const struct aog_state *state)
+{
+    uint32_t applied = 0;
+    uint32_t skipped = 0;
 
-    (void)snprintf(run->step, sizeof(run->step), "step2/sensor");
-    a = s = 0;
-    if (apply_sites(run, state->sensor->sites, state->sensor->site_count, 0, &a, &s) != 0)
-        return -1;
-    {
-        uint8_t record_now[0x170];
-        uint32_t rec_addr = 0;
-
-        if (rec_find(run, state->sensor->record, &rec_addr) != 0)
-            return -1;
-        if (cp_read(run, rec_addr, record_now, sizeof(record_now), "record: before step 2") != 0)
-            return -1;
-        if (rec_apply(run, state->sensor->record, rec_addr, 0, &a, &s) != 0)
-            return -1;
+    if (!(run->cfg.only & (AOG_STEP_DMM | AOG_STEP_SENSOR | AOG_STEP_OUTPUT |
+                           AOG_STEP_ENCODER | AOG_STEP_LCD))) {
+        aog_log(run, "%s nothing selected to write (only=0x%x)", AOG_LOG_PREFIX,
+                (unsigned)run->cfg.only);
+        return 0;
     }
-    aog_log(run, "%s step=2 sensor applied=%u skipped=%u (with stored record)", AOG_LOG_PREFIX, a, s);
 
-    (void)snprintf(run->step, sizeof(run->step), "step3/output");
-    a = s = 0;
-    if (apply_guards(run, state->output->guards, state->output->guard_count, "output guard") != 0)
-        return -1;
-    if (apply_sites(run, state->output->sites, state->output->site_count, 0, &a, &s) != 0)
-        return -1;
-    aog_log(run, "%s step=3 output applied=%u skipped=%u", AOG_LOG_PREFIX, a, s);
+    if (run->cfg.only & AOG_STEP_DMM) {
+        (void)snprintf(run->step, sizeof(run->step), "step1/dmm");
+        if (dmm_run(run, state->dmm, 0, &applied, &skipped) != 0)
+            return -1;
+        aog_log(run, "%s step=1 dmm applied=%u skipped=%u", AOG_LOG_PREFIX, applied, skipped);
+    }
 
-    (void)snprintf(run->step, sizeof(run->step), "step4/encoder");
-    a = s = 0;
-    if (apply_guards(run, state->encoder->guards, state->encoder->guard_count, "encoder guard") != 0)
-        return -1;
-    if (apply_sites(run, state->encoder->sites, state->encoder->site_count, 0, &a, &s) != 0)
-        return -1;
-    aog_log(run, "%s step=4 encoder applied=%u skipped=%u", AOG_LOG_PREFIX, a, s);
+    if (run->cfg.only & AOG_STEP_SENSOR) {
+        (void)snprintf(run->step, sizeof(run->step), "step2/sensor");
+        applied = skipped = 0;
+        if (apply_sites(run, state->sensor->sites, state->sensor->site_count, 0,
+                        &applied, &skipped) != 0)
+            return -1;
+        {
+            uint32_t rec_addr = 0;
 
-    if (run->cfg.lcd) {
+            if (rec_find(run, state->sensor->record, &rec_addr) != 0)
+                return -1;
+            if (rec_apply(run, state->sensor->record, rec_addr, 0, &applied, &skipped) != 0)
+                return -1;
+        }
+        aog_log(run, "%s step=2 sensor applied=%u skipped=%u (with stored record)",
+                AOG_LOG_PREFIX, applied, skipped);
+        if (skipped)
+            aog_log(run, "%s note: %u sensor block(s) already held the patch from an earlier "
+                         "boot; a warm boot (battery in) keeps the camera's own state and the "
+                         "patch does not take effect, use a cold boot (battery out for 10 s)",
+                    AOG_LOG_PREFIX, skipped);
+    }
+
+    if (run->cfg.only & AOG_STEP_OUTPUT) {
+        (void)snprintf(run->step, sizeof(run->step), "step3/output");
+        applied = skipped = 0;
+        if (apply_guards(run, state->output->guards, state->output->guard_count,
+                         "output guard") != 0)
+            return -1;
+        if (apply_sites(run, state->output->sites, state->output->site_count, 0,
+                        &applied, &skipped) != 0)
+            return -1;
+        aog_log(run, "%s step=3 output applied=%u skipped=%u", AOG_LOG_PREFIX, applied, skipped);
+    }
+
+    if (run->cfg.only & AOG_STEP_ENCODER) {
+        (void)snprintf(run->step, sizeof(run->step), "step4/encoder");
+        applied = skipped = 0;
+        if (apply_guards(run, state->encoder->guards, state->encoder->guard_count,
+                         "encoder guard") != 0)
+            return -1;
+        if (apply_sites(run, state->encoder->sites, state->encoder->site_count, 0,
+                        &applied, &skipped) != 0)
+            return -1;
+        aog_log(run, "%s step=4 encoder applied=%u skipped=%u", AOG_LOG_PREFIX, applied, skipped);
+    }
+
+    if ((run->cfg.only & AOG_STEP_LCD) && run->cfg.lcd) {
         (void)snprintf(run->step, sizeof(run->step), "step5/lcd");
-        a = s = 0;
+        applied = skipped = 0;
         if (apply_guards(run, state->lcd->guards, state->lcd->guard_count, "lcd guard") != 0)
             return -1;
-        if (apply_sites(run, state->lcd->sites, state->lcd->site_count, 0, &a, &s) != 0)
+        if (apply_sites(run, state->lcd->sites, state->lcd->site_count, 0,
+                        &applied, &skipped) != 0)
             return -1;
-        aog_log(run, "%s step=5 lcd applied=%u skipped=%u", AOG_LOG_PREFIX, a, s);
+        aog_log(run, "%s step=5 lcd applied=%u skipped=%u", AOG_LOG_PREFIX, applied, skipped);
+    } else if (!(run->cfg.only & AOG_STEP_LCD)) {
+        aog_log(run, "%s step=5 lcd not selected", AOG_LOG_PREFIX);
     } else {
         aog_log(run, "%s step=5 lcd skipped (lcd=false)", AOG_LOG_PREFIX);
     }
@@ -1078,40 +1348,127 @@ static int run_state(struct aog_run *run, const struct aog_state *state)
 static void *aog_worker(void *arg)
 {
     struct aog_run *run = (struct aog_run *)arg;
+    const struct aog_state *state;
+    int mode_index;
 
     pm_sleep_ms((uint32_t)run->cfg.settle_ms);
     cfg_load(run);
-
     (void)snprintf(run->step, sizeof(run->step), "start");
     if (run->cfg.mode == AOG_MODE_OFF) {
         aog_log(run, "%s mode=off: nothing is written", AOG_LOG_PREFIX);
         cfg_write_state(run, "off");
         return NULL;
     }
-    aog_log(run, "%s start mode=%s family=%s lcd=%d libmpr=%s",
-            AOG_LOG_PREFIX, run->cfg.mode == AOG_MODE_4K ? "4k" : "57k",
-            run->cfg.family ? "pal" : "ntsc", run->cfg.lcd,
-            run->libmpr_found ? "mapped" : "NOT mapped");
-
+    aog_log(run, "%s starting mode=%s lcd=%d: waiting for CP and libmpr",
+            AOG_LOG_PREFIX, run->cfg.mode == AOG_MODE_4K ? "4k" : "57k", run->cfg.lcd);
     if (wait_ready(run) != 0) {
         aog_log(run, "%s STOPPED before any write: %s", AOG_LOG_PREFIX, run->err);
         cfg_write_state(run, "failed");
         return NULL;
     }
-
-    if (run_state(run, &aog_states[run->cfg.mode - 1][run->cfg.family]) != 0) {
-        if (run->err[0] == '\0')
-            (void)snprintf(run->err, sizeof(run->err), "unknown failure");
-        aog_log(run, "%s STOPPED at %s: %s", AOG_LOG_PREFIX, run->step, run->err);
-        aog_log(run, "%s steps already written stay in memory: do not record; a cold boot "
-                     "(battery out for 10 s) restores the camera", AOG_LOG_PREFIX);
+    aog_log(run, "%s channels ready: CP answered, libmpr=%s", AOG_LOG_PREFIX,
+            run->libmpr_found ? "mapped" : "NOT mapped");
+    (void)dma_resolve(run);
+    if (cp_patch_installed(run) != 0) {
+        aog_log(run, "%s STOPPED before any write: %s", AOG_LOG_PREFIX, run->err);
         cfg_write_state(run, "failed");
         return NULL;
     }
-    aog_log(run, "%s ALL STEPS IN PLACE (%s, %s): record 4K 24p/25p, full frame. "
-                 "A cold boot restores the camera.",
-            AOG_LOG_PREFIX, run->cfg.mode == AOG_MODE_4K ? "3840x2560" : "5760x3840",
-            run->cfg.family ? "PAL" : "NTSC");
+
+    mode_index = run->cfg.mode - 1;
+
+    if (run->cfg.family < 0) {
+        char ntsc_err[sizeof(run->err)];
+        char pal_err[sizeof(run->err)];
+        int ntsc_ok;
+        int pal_ok;
+
+        memset(ntsc_err, 0, sizeof(ntsc_err));
+        memset(pal_err, 0, sizeof(pal_err));
+        ntsc_ok = precheck_state(run, &aog_states[mode_index][0]) == 0;
+        if (!ntsc_ok)
+            (void)snprintf(ntsc_err, sizeof(ntsc_err), "%s", run->err);
+        run->err[0] = '\0';
+        pal_ok = precheck_state(run, &aog_states[mode_index][1]) == 0;
+        if (!pal_ok)
+            (void)snprintf(pal_err, sizeof(pal_err), "%s", run->err);
+        run->err[0] = '\0';
+        if (ntsc_ok == pal_ok) {
+            aog_fail(run, "cannot tell NTSC from PAL: ntsc=%s (%s), pal=%s (%s)",
+                     ntsc_ok ? "matches" : "no", ntsc_err,
+                     pal_ok ? "matches" : "no", pal_err);
+            aog_log(run, "%s STOPPED before any write: %s", AOG_LOG_PREFIX, run->err);
+            aog_log(run, "%s set family to ntsc or pal in config.txt if the detection is wrong",
+                    AOG_LOG_PREFIX);
+            cfg_write_state(run, "failed");
+            return NULL;
+        }
+        run->cfg.family = ntsc_ok ? 0 : 1;
+        state = &aog_states[mode_index][run->cfg.family];
+        aog_log(run, "%s family=auto -> %s (only this family holds the stock bytes)",
+                AOG_LOG_PREFIX, run->cfg.family ? "pal" : "ntsc");
+        if (run->cfg.reset_first && reset_state_to_stock(run, state) != 0) {
+            aog_log(run, "%s STOPPED at %s: %s", AOG_LOG_PREFIX, run->step, run->err);
+            cfg_write_state(run, "failed");
+            return NULL;
+        }
+        if (apply_state(run, state) != 0) {
+            if (run->err[0] == '\0')
+                (void)snprintf(run->err, sizeof(run->err), "unknown failure");
+            aog_log(run, "%s STOPPED at %s: %s", AOG_LOG_PREFIX, run->step, run->err);
+            aog_log(run, "%s steps already written stay in memory: do not record; a cold boot "
+                         "(battery out for 10 s) restores the camera", AOG_LOG_PREFIX);
+            cfg_write_state(run, "failed");
+            return NULL;
+        }
+    } else {
+        char configured[sizeof(run->err)];
+        int other;
+
+        state = &aog_states[mode_index][run->cfg.family];
+        memset(configured, 0, sizeof(configured));
+        if (run->cfg.reset_first && reset_state_to_stock(run, state) != 0) {
+            aog_log(run, "%s STOPPED at %s: %s", AOG_LOG_PREFIX, run->step, run->err);
+            cfg_write_state(run, "failed");
+            return NULL;
+        }
+        if (precheck_state(run, state) != 0) {
+            (void)snprintf(configured, sizeof(configured), "%s", run->err);
+            run->err[0] = '\0';
+            other = run->cfg.family ? 0 : 1;
+            if (precheck_state(run, &aog_states[mode_index][other]) == 0) {
+                aog_log(run, "%s note: the camera's stock matches family=%s, not %s; "
+                             "set family to auto or %s",
+                        AOG_LOG_PREFIX, other ? "pal" : "ntsc",
+                        run->cfg.family ? "pal" : "ntsc", other ? "pal" : "ntsc");
+            }
+            (void)snprintf(run->err, sizeof(run->err), "%s", configured);
+            aog_log(run, "%s STOPPED at %s: %s", AOG_LOG_PREFIX, run->step, run->err);
+            aog_log(run, "%s steps already written stay in memory: do not record; a cold boot "
+                         "(battery out for 10 s) restores the camera", AOG_LOG_PREFIX);
+            cfg_write_state(run, "failed");
+            return NULL;
+        }
+        if (apply_state(run, state) != 0) {
+            if (run->err[0] == '\0')
+                (void)snprintf(run->err, sizeof(run->err), "unknown failure");
+            aog_log(run, "%s STOPPED at %s: %s", AOG_LOG_PREFIX, run->step, run->err);
+            aog_log(run, "%s steps already written stay in memory: do not record; a cold boot "
+                         "(battery out for 10 s) restores the camera", AOG_LOG_PREFIX);
+            cfg_write_state(run, "failed");
+            return NULL;
+        }
+    }
+
+    if (run->cfg.only == AOG_STEP_ALL) {
+        aog_log(run, "%s ALL STEPS IN PLACE (%s, %s): record 4K 24p/25p, full frame. "
+                     "A cold boot restores the camera.",
+                AOG_LOG_PREFIX, run->cfg.mode == AOG_MODE_4K ? "3840x2560" : "5760x3840",
+                run->cfg.family ? "PAL" : "NTSC");
+    } else {
+        aog_log(run, "%s partial run: only=0x%x; the camera is NOT in the full open-gate state",
+                AOG_LOG_PREFIX, (unsigned)run->cfg.only);
+    }
     cfg_write_state(run, "applied");
     return NULL;
 }
@@ -1158,14 +1515,6 @@ PilotStatus pilot_module_init(const PilotApi *api)
     g_run.api = api;
     g_run.devmem_fd = -1;
     pthread_mutex_unlock(&g_lock);
-
-    /* Make sure /pilot/modules/pilot_a7c2_open_gate/ exists before the worker
-     * reads config.txt and later writes state.txt. */
-    if (api->get_module_dir) {
-        char dir[192];
-
-        (void)api->get_module_dir("pilot_a7c2_open_gate", dir, sizeof(dir));
-    }
 
     pm_emit_log(api, AOG_LOG_PREFIX " module loaded; applying the open-gate state in a worker");
 #ifdef AOG_HOST_TEST

@@ -32,6 +32,7 @@ static uint32_t g_avcam_size;
 static uint8_t *g_libmpr;
 static uint32_t g_libmpr_size;
 static int g_libmpr_present = 1;
+static int g_cp_patch_present = 1;
 
 static int g_cp_writes;
 static int g_avcam_writes;
@@ -132,8 +133,8 @@ static PilotStatus host_cp_write(uint64_t addr, const void *input, size_t len)
     return cp_commit(addr, NULL, input, len);
 }
 
-static PilotStatus host_cp_patch(uint64_t addr, const void *expected,
-                                 const void *replacement, size_t len)
+PilotStatus host_cp_patch(uint64_t addr, const void *expected,
+                          const void *replacement, size_t len)
 {
     return cp_commit(addr, expected, replacement, len);
 }
@@ -192,6 +193,13 @@ static void build_cp(const struct aog_state *st, uint32_t record_mode)
     const uint32_t rec_addr = 0x02001000u;
 
     regions_reset();
+
+    if (g_cp_patch_present) {
+        uint32_t w;
+
+        for (w = 0; w < AOG_CP_WINDOW_COUNT; w++)
+            region_new(aog_cp_windows[w].va, aog_cp_windows[w].len, aog_cp_windows[w].sig);
+    }
 
     /* pointer chain: imager -> ctrl -> obj -> (count, ids, base) */
     imager[0] = (uint8_t)ctrl_addr;
@@ -618,6 +626,137 @@ static void tamper_encoder_guard(const struct aog_state *st)
     g_avcam[g->addr] ^= 0x01;
 }
 
+static void test_auto(const char *name, int mode, const char *mode_text, int mem_family,
+                      int expect_family)
+{
+    const struct aog_state *st = &aog_states[mode][mem_family];
+    char config[160];
+
+    printf("== %s\n", name);
+    snprintf(config, sizeof(config),
+             "{\"mode\":\"%s\",\"family\":\"auto\",\"settle_ms\":0,\"retries\":1,\"retry_ms\":1}",
+             mode_text);
+    g_config = config;
+    g_libmpr_present = 1;
+    g_cp_writes = g_avcam_writes = g_libmpr_writes = 0;
+    run_module(st, st->sensor->record->mode_id);
+    printf("  writes: cp=%d avcam=%d libmpr=%d\n", g_cp_writes, g_avcam_writes, g_libmpr_writes);
+    if (g_cp_writes == 0 || g_avcam_writes == 0)
+        fail("%s: expected writes", name);
+    check_patch_set(st, 1);
+    if (!strstr(g_state_written, expect_family ? "family=pal" : "family=ntsc"))
+        fail("%s: detected family wrong: %s", name, g_state_written);
+    if (!strstr(g_state_written, "result=applied"))
+        fail("%s: state.txt not applied", name);
+}
+
+static void test_auto_ambiguous(void)
+{
+    const struct aog_state *st = &aog_states[0][0];
+
+    printf("== family=auto with neither stock\n");
+    g_config = "{\"mode\":\"4k\",\"family\":\"auto\",\"settle_ms\":0,\"retries\":1,\"retry_ms\":1}";
+    g_libmpr_present = 1;
+    build_cp(st, st->sensor->record->mode_id);
+    build_enc(st->encoder);
+    tamper_sensor(st);
+    aog_host_reset();
+    memset(g_state_written, 0, sizeof(g_state_written));
+    g_cp_writes = g_avcam_writes = g_libmpr_writes = 0;
+    {
+        PilotApi api = make_api();
+
+        (void)pilot_module_init(&api);
+    }
+    printf("  writes: cp=%d avcam=%d libmpr=%d\n", g_cp_writes, g_avcam_writes, g_libmpr_writes);
+    if (g_cp_writes || g_avcam_writes || g_libmpr_writes)
+        fail("ambiguous auto: wrote anyway");
+    if (!strstr(g_state_written, "result=failed"))
+        fail("ambiguous auto: state.txt not failed");
+}
+
+static void test_missing_cp_patch(void)
+{
+    const struct aog_state *st = &aog_states[0][0];
+
+    printf("== CP UIPC patch missing stops before any write\n");
+    g_config = "{\"mode\":\"4k\",\"family\":\"auto\",\"settle_ms\":0,\"retries\":1,\"retry_ms\":1}";
+    g_libmpr_present = 1;
+    g_cp_patch_present = 0;
+    build_cp(st, st->sensor->record->mode_id);
+    build_enc(st->encoder);
+    aog_host_reset();
+    memset(g_state_written, 0, sizeof(g_state_written));
+    g_cp_writes = g_avcam_writes = g_libmpr_writes = 0;
+    {
+        PilotApi api = make_api();
+
+        (void)pilot_module_init(&api);
+    }
+    g_cp_patch_present = 1;
+    printf("  writes: cp=%d avcam=%d libmpr=%d\n", g_cp_writes, g_avcam_writes, g_libmpr_writes);
+    if (g_cp_writes || g_avcam_writes || g_libmpr_writes)
+        fail("missing CP patch: wrote anyway");
+    if (!strstr(g_state_written, "result=failed"))
+        fail("missing CP patch: state.txt not failed");
+}
+
+static void test_only_lcd(void)
+{
+    const struct aog_state *st = &aog_states[0][0];
+    uint32_t i;
+
+    printf("== only=lcd writes the rear-screen words and nothing else\n");
+    g_config = "{\"mode\":\"4k\",\"family\":\"ntsc\",\"only\":\"lcd\",\"settle_ms\":0,\"retries\":1,\"retry_ms\":1}";
+    g_libmpr_present = 1;
+    g_cp_patch_present = 1;
+    g_cp_writes = g_avcam_writes = g_libmpr_writes = 0;
+    run_module(st, st->sensor->record->mode_id);
+    printf("  writes: cp=%d avcam=%d libmpr=%d\n", g_cp_writes, g_avcam_writes, g_libmpr_writes);
+    if (g_cp_writes == 0 || g_avcam_writes != 0)
+        fail("only=lcd: unexpected writes");
+    for (i = 0; i < st->lcd->site_count; i++) {
+        const struct aog_patch *p = &st->lcd->sites[i];
+
+        if (!mem_is(AOG_TGT_CP, p->addr, aog_patch + p->patch_off, p->len))
+            fail("only=lcd: lcd site 0x%08x not patched", p->addr);
+    }
+    for (i = 0; i < st->sensor->site_count; i++) {
+        const struct aog_patch *p = &st->sensor->sites[i];
+
+        if (!mem_is(AOG_TGT_CP, p->addr, aog_stock + p->stock_off, p->len))
+            fail("only=lcd: sensor site 0x%08x changed", p->addr);
+    }
+    if (!strstr(g_state_written, "result=applied"))
+        fail("only=lcd: state.txt not applied");
+}
+
+static void test_only_none(void)
+{
+    const struct aog_state *st = &aog_states[0][0];
+
+    printf("== only=none checks but writes nothing\n");
+    g_config = "{\"mode\":\"4k\",\"family\":\"ntsc\",\"only\":\"none\",\"settle_ms\":0,\"retries\":1,\"retry_ms\":1}";
+    g_libmpr_present = 1;
+    g_cp_patch_present = 1;
+    build_cp(st, st->sensor->record->mode_id);
+    build_enc(st->encoder);
+    aog_host_reset();
+    memset(g_state_written, 0, sizeof(g_state_written));
+    g_cp_writes = g_avcam_writes = g_libmpr_writes = 0;
+    {
+        PilotApi api = make_api();
+
+        (void)pilot_module_init(&api);
+    }
+    printf("  writes: cp=%d avcam=%d libmpr=%d\n", g_cp_writes, g_avcam_writes, g_libmpr_writes);
+    if (g_cp_writes || g_avcam_writes || g_libmpr_writes)
+        fail("only=none: wrote anyway");
+    check_stock(st);
+    if (!strstr(g_state_written, "result=applied"))
+        fail("only=none: state.txt not applied");
+}
+
 static void test_off(void)
 {
     const struct aog_state *st = &aog_states[0][0];
@@ -647,7 +786,7 @@ static void test_missing_libmpr(void)
     const struct aog_state *st = &aog_states[0][0];
 
     printf("== libmpr.so missing stops before any write\n");
-    g_config = "{\"mode\":\"4k\",\"family\":\"ntsc\"}";
+    g_config = "{\"mode\":\"4k\",\"family\":\"ntsc\",\"retries\":1,\"retry_ms\":1}";
     g_libmpr_present = 0;
     build_cp(st, st->sensor->record->mode_id);
     build_enc(st->encoder);
@@ -685,6 +824,13 @@ int main(void)
     test_apply("5.7K NTSC", 1, 0, cfg57k, 1);
     test_apply("5.7K PAL", 1, 1, cfg57kpal, 1);
     test_apply("4K NTSC without the rear-screen step", 0, 0, cfg4knolcd, 0);
+    test_auto("4K NTSC memory, family=auto", 0, "4k", 0, 0);
+    test_auto("4K PAL memory, family=auto", 0, "4k", 1, 1);
+    test_auto("5.7K PAL memory, family=auto", 1, "57k", 1, 1);
+    test_auto_ambiguous();
+    test_missing_cp_patch();
+    test_only_none();
+    test_only_lcd();
     test_off();
     test_missing_libmpr();
     test_fail_closed("PAL config on NTSC memory (record mode differs)", 0, 0, cfg4kpal, NULL);

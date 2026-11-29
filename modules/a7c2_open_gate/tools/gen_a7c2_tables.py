@@ -59,6 +59,46 @@ TARGET_CP = 0
 TARGET_LIBMPR = 1
 TARGET_AVCAM = 2
 
+# A CP site larger than this is split: the CP-side UIPC handler writes a
+# message with interrupts disabled, so one 3000-byte message is far too long.
+# 64 bytes matches the cache line the kit's own write libraries use.
+CP_CHUNK = 64
+CP_PATCH_VA = 0x00C63EA4
+CP_PATCH_BIN = MODULE_DIR.parents[1] / "patch" / "cp" / "a7c2_uipc_v4" / "patch.bin"
+CP_MAP = MODULE_DIR.parents[1] / "patch.a7c2.json"
+CP_VA_BASE = 0x108000
+
+
+def cp_windows():
+    """All four windows of patch.a7c2.json's cp.patch, as (id, VA, first 16 bytes).
+
+    The handler alone is not enough: its cave sits in a CP readonly/XN page and
+    only the two boot-remap windows make that page executable.  Sending a UIPC
+    message without them jumps into an XN page and resets the CP - which is
+    exactly what a camera with only the handler showed."""
+    d = json.loads(read_text(CP_MAP))
+    cp = d.get("cp", {}).get("patch")
+    if not cp or not cp.get("patches"):
+        die("no cp.patch.patches in %s" % CP_MAP)
+    out = []
+    for p in cp["patches"]:
+        after = bytes.fromhex(p["after"])
+        if not after:
+            die("cp window %s has no bytes" % p.get("id"))
+        out.append((p.get("id", "?"), int(p["offset"]) + CP_VA_BASE, after[:16]))
+    return out
+
+
+def split_cp_sites(sites):
+    out = []
+    for target, addr, stock, patch in sites:
+        if target == TARGET_CP and len(stock) > CP_CHUNK:
+            for off in range(0, len(stock), CP_CHUNK):
+                out.append((target, addr + off, stock[off:off + CP_CHUNK], patch[off:off + CP_CHUNK]))
+        else:
+            out.append((target, addr, stock, patch))
+    return out
+
 
 def die(msg: str) -> "NoReturn":  # type: ignore[name-defined]
     sys.stderr.write("gen_a7c2_tables: %s\n" % msg)
@@ -531,6 +571,20 @@ def main() -> None:
     e.emit("#define AOG_AVCAM_PHYS       0x%08XULL" % AVCAM_PHYS)
     e.emit("#define AOG_REC_IMAGER       0x%08Xul" % REC_IMAGER)
     e.emit("#define AOG_REC_CTRL_DRVPARAM 0x%Xul" % REC_CTRL_DRVPARAM)
+    windows = cp_windows()
+    e.emit("/* The four windows of patch.a7c2.json's cp.patch (VA = file offset + 0x108000):")
+    e.emit(" * receiver-hook, uipc-v4-handler and the two boot-remap windows that make the")
+    e.emit(" * handler's cave executable.  A UIPC message may only be sent when all four are")
+    e.emit(" * installed; see patch/cp/a7c2_uipc_v4/README.md. */")
+    e.emit("struct aog_cp_window { const char *id; uint32_t va; uint16_t len; const uint8_t *sig; };")
+    for i, (wid, va, sig) in enumerate(windows):
+        e.emit("static const uint8_t aog_cp_sig_%d[%d] = { %s };" %
+               (i, len(sig), ", ".join("0x%02x" % b for b in sig)))
+    e.emit("static const struct aog_cp_window aog_cp_windows[] = {")
+    for i, (wid, va, sig) in enumerate(windows):
+        e.emit('    { "%s", 0x%08xu, %uu, aog_cp_sig_%d },' % (wid, va, len(sig), i))
+    e.emit("};")
+    e.emit("#define AOG_CP_WINDOW_COUNT %uu" % len(windows))
     e.emit()
     e.emit("enum {")
     e.emit("    AOG_TGT_CP = 0,     /* coprocessor address; Pilot picks UIPC or /dev/pcidma */")
@@ -617,7 +671,7 @@ def main() -> None:
             name = "aog_%s_%s_sensor" % (mode, fam)
             e.emit("/* %s/%s: %s, %d sites + the 0x%x stored record of mode 0x%x */" % (
                 mode, fam, s["path"].name, len(s["sites"]), s["record"]["rec_size"], s["record"]["mode_id"]))
-            e.patches(name + "_sites", [(TARGET_CP, a, st, pa) for a, st, pa in s["sites"]])
+            e.patches(name + "_sites", split_cp_sites([(TARGET_CP, a, st, pa) for a, st, pa in s["sites"]]))
             rec = dict(s["record"])
             rec["name"] = "%s_%s" % (mode, fam)
             e.record(rec)
@@ -630,7 +684,7 @@ def main() -> None:
         w = outputs[mode]
         name = "aog_%s_output" % mode
         e.emit("/* %s: %s, %d words, %d guards */" % (mode, design, len(w["sites"]), len(w["guards"])))
-        e.patches(name + "_sites", [(TARGET_CP, a, st, pa) for a, st, pa in w["sites"]])
+        e.patches(name + "_sites", split_cp_sites([(TARGET_CP, a, st, pa) for a, st, pa in w["sites"]]))
         e.guards(name + "_guards", [(TARGET_CP, a, d) for a, d in w["guards"]])
         e.emit("static const struct aog_words %s = { %s_sites, %s_SITES_COUNT, %s_guards, %s_GUARDS_COUNT };" % (
             name, name, name.upper(), name, name.upper()))
@@ -638,7 +692,7 @@ def main() -> None:
 
     e.emit("/* rear screen at 3:2 with the focus frames: %s, %d words, %d guards */" % (
         LCD_DESIGN, len(lcd["sites"]), len(lcd["guards"])))
-    e.patches("aog_lcd_sites", [(TARGET_CP, a, st, pa) for a, st, pa in lcd["sites"]])
+    e.patches("aog_lcd_sites", split_cp_sites([(TARGET_CP, a, st, pa) for a, st, pa in lcd["sites"]]))
     e.guards("aog_lcd_guards", [(TARGET_CP, a, d) for a, d in lcd["guards"]])
     e.emit("static const struct aog_words aog_lcd = { aog_lcd_sites, AOG_LCD_SITES_COUNT, aog_lcd_guards, AOG_LCD_GUARDS_COUNT };")
     e.emit()

@@ -8,6 +8,19 @@
 
 适用机型：**Sony ILCE-7CM2（A7 C II）固件 2.01**。其他机身、其他固件都会被前置检查拒绝（不写任何字节）。
 
+## 实机状态（2026-11-30，A7 C II 2.01）
+
+| 项 | 结果 |
+|---|---|
+| 冷启动后应用 | ✅ 五步全部写入并回读通过，后屏 3:2、OG 录像正常（首次冷启动实测） |
+| CP 写入通道 | ✅ 改用 `libsencore` 的 `dmm_alloc` / `/dev/mem` / `sen_dma_transfer`（PC 工具同款），实测可写 CP 代码窗口 |
+| Pilot UIPC 写 CP | ❌ 此机不可用：4 个 CP 窗口字节都在，但 `boot-remap` 运行时未生效，第一条 UIPC 消息就让 CP 重启 → 不再使用 |
+| 热启动（关机再开、不拔电池） | ❌ 无效：CP 内存保留上次的 26/105 个 sensor 块，相机按混合状态完成初始化；`reset_first` 逆写成 stock 后，相机在几毫秒内又恢复成 patch，应用读回仍是 patch |
+| `reset_first` | 已实现但实测对热启动无效（保留作诊断/未来用） |
+| `watch` 持续修复 | ❌ 已证伪并移除：相机热启动时每隔约 2 秒把 26 个 sensor 块重建为 stock，模块与它抢写，切 movie 时会灰屏死机 |
+
+**结论：每次需要 OG 时必须冷启动（电池取出 10 秒再装回）后应用；应用后不要关机/换电，否则需要重新冷启动。** PC 工具同样只保证「冷启动后应用一次」。
+
 ## 功能
 
 | 模式 | 文件 | 帧率 | 说明 |
@@ -59,12 +72,12 @@ PC 工具（`open_gate_apply_c2.py`）一步一个 level；本模块在开机时
    }
    ```
 
-3. 可选：在 `/pilot/modules/pilot_a7c2_open_gate/config.txt` 写配置（JSON）。没有这个文件时默认 `4k`、`ntsc`、后屏步骤开启：
+3. 可选：在 `/pilot/modules/<模块文件名>/config.txt` 写配置（JSON），**目录随模块文件名走**——模块若存为 `OGTEST.so`，配置就是 `A:\pilot\modules\OGTEST\config.txt`。没有这个文件时默认 `4k`、`auto`、后屏步骤开启：
 
    ```json
    {
      "mode": "4k",
-     "family": "ntsc",
+     "family": "auto",
      "lcd": true,
      "settle_ms": 2000,
      "retries": 20,
@@ -73,11 +86,12 @@ PC 工具（`open_gate_apply_c2.py`）一步一个 level；本模块在开机时
    ```
 
    - `mode`：`4k`、`57k`、`off`（`off` 时什么都不写，可用来临时停用而不删模块）。
-   - `family`：`ntsc` 或 `pal`，必须与相机菜单 `Area/Date > NTSC/PAL Selector` 一致。
+   - `family`：`auto`（默认）、`ntsc` 或 `pal`。`auto` 把两套设计的完整 stock 各校验一遍，只有恰好一套通过才应用；两套都通过或都不通过就停止、不写，并在日志里列出两套的失败原因。哪一套通过由相机菜单 `Area/Date > NTSC/PAL Selector` 的当前值决定。
    - `lcd`：后屏 3:2 与对焦框（PC 工具的 `--no-lcd32` 对应 `false`）。
    - `settle_ms`：模块加载后等待 appFw/CP 就绪的时间；`retries`/`retry_ms`：CP 探测重试。
 
-4. 完整断电重启（换卡后重新冷启动），把 Still/Movie/S&Q 拨到 **STILLS**。
+4. **每次需要 OG 时都要冷启动**：电池取出 10 秒再装回，把 Still/Movie/S&Q 拨到 **STILLS**。
+   日志出现 `ALL STEPS IN PLACE` 后（约 2 秒）再切 movie。关机再开（不拔电池）不会生效，日志会提示 `warm boot`。
 5. 菜单里设置：文件格式 **XAVC HS 4K** 或 **XAVC S 4K**、帧率 **24p**（PAL：**25p + XAVC S 4K**）、
    全画幅（APS-C/Super 35 关）、不是 S&Q。`57k` 模式只支持 XAVC HS 4K。
 6. 切到 movie，录像。后屏应显示整幅 3:2。
@@ -94,10 +108,11 @@ PC 工具（`open_gate_apply_c2.py`）一步一个 level；本模块在开机时
 一次成功的日志形如：
 
 ```text
-A7C2_OPEN_GATE config mode=4k family=ntsc lcd=1 settle_ms=2000 retries=20/500ms
-A7C2_OPEN_GATE start mode=4k family=ntsc lcd=1 libmpr=mapped
-A7C2_OPEN_GATE state=4k-ntsc
-A7C2_OPEN_GATE precheck ok: stock bytes match, no write yet
+A7C2_OPEN_GATE config mode=4k family=auto lcd=1 settle_ms=2000 retries=20/500ms
+A7C2_OPEN_GATE starting mode=4k lcd=1: waiting for CP and libmpr
+A7C2_OPEN_GATE channels ready: CP answered, libmpr=mapped
+A7C2_OPEN_GATE precheck 4k-ntsc: stock bytes match, no write yet
+A7C2_OPEN_GATE family=auto -> ntsc (only this family holds the stock bytes)
 A7C2_OPEN_GATE step=1 dmm applied=4 skipped=0
 A7C2_OPEN_GATE step=2 sensor applied=14 skipped=0 (with stored record)
 A7C2_OPEN_GATE step=3 output applied=1 skipped=0
@@ -109,6 +124,21 @@ A7C2_OPEN_GATE ALL STEPS IN PLACE (3840x2560, NTSC): record 4K 24p/25p, full fra
 如果失败，日志会停在第一个失败步骤并给出地址/原因，例如
 `precheck FAILED: site: CP read 0x... rc=...`、`dmm: record ...`、`libmpr offset 0x... holds neither stock nor patch bytes`。
 **precheck 阶段失败时不会有任何写入**；应用阶段失败时，当前步骤已写的内容会尽量写回（与 PC 工具的回滚一致），之前成功的步骤保留。冷启动即可恢复。
+
+## 故障排查
+
+日志里出现 `precheck FAILED` 时，按最后一行给出的位置判断：
+
+| 日志 | 含义 | 处理 |
+|---|---|---|
+| `record: mode 0x8c0 byte +0xbc holds 0xc8, neither stock 0xef nor patch 0xdd` | 24p 记录里的时序字节是 25p/PAL 的值（0xc8）；`family=ntsc` 选错了 | 新版本默认 `family=auto`；也可显式写 `"family": "pal"` |
+| `cannot tell NTSC from PAL: ntsc=no ..., pal=no ...` | 两套都不匹配：固件不是 2.01、相机设置/驱动模式不同，或记录尚未初始化 | 确认固件与 `NTSC/PAL Selector`；把 `settle_ms` 加大（例如 8000）后冷启动重试 |
+| `libmpr.so is not mapped in this process` | 开机至等待超时，`libmpr.so` 还没映射进 appFw 进程 | 把 `settle_ms`/`retries` 加大；若始终出现，说明该固件里 libmpr 在别的进程，需要换通道 |
+| `dmm: record ... is 0x.., file says 0x..` | DMM 已被使用过（进过 movie）或不是冷启动 | 冷启动（电池取出 10 秒）后重试 |
+| `CP read ... rc=-3` | 该地址不在 Pilot 的 CP 可访问区间，或地址属于另一套（NTSC/PAL）表 | 检查 `family` |
+| `note: N sensor block(s) already held the patch from an earlier boot ...` | 热启动（没拔电池）残留；相机按自己的状态初始化，补写无效 | 冷启动：电池取出 10 秒 |
+
+模块在 `precheck` 阶段失败时**不会写入任何字节**；在应用阶段失败时会把当前步骤写过的字节尽量写回，之前成功的步骤保留。两种情况都冷启动恢复。
 
 ## 未验证项（实话）
 
@@ -122,7 +152,7 @@ A7C2_OPEN_GATE ALL STEPS IN PLACE (3840x2560, NTSC): record 4K 24p/25p, full fra
    因此**必须在冷启动后、进入 movie 之前应用**；Pilot 模块正好在开机早期加载，但热加载/重启场景不保证。
 6. **C2 预览循环不包含**：`lcdcycle_c2_v1` 要改写 appFw 的 `.rela.dyn` 洞穴并挂两个调用点，
    属于「盲写代码 + 精确触发」的另一块工作，v1 不做。需要 1.33×/1.6× 预览时请仍用 PC 工具。
-7. **PAL 不会自动检测**：`family` 由配置决定；选错时 precheck 会停（存储记录的 mode id 或站点字节不匹配）。
+7. **NTSC/PAL 判定靠两套 stock 校验**：`family=auto` 时两套各跑一遍 precheck，只有恰好一套通过才应用；两套都通过或都不通过会停止（不写）。若相机记录与所选设置不一致（例如 24p 记录的 `+0xbc` 是另一套的值），日志会列出两套失败原因，请确认 `Area/Date > NTSC/PAL Selector` 后显式写 `family`。
 
 ## 构建
 
