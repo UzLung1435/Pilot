@@ -99,31 +99,33 @@ python patch/on_camera.py --cp-restore  # 还原
 - `STATUS_VA 0x00C64180` 是补丁自己写的状态页（`'PTCH'` 魔数），
   `cp_uipc_probe_v4_locked()` 用 `SELF_END` 发 size=0 探测帧来区分 v4 固件。
 
-## 追加：开机单页重映射（形态 1，当前 spec）
+## 让 cave 可执行：改标志位（形态 0，当前 spec）
 
-CP 头表把 `0xC30000..0x10C6B84` 标成 `readonly_data`，引导区建表时用
-`r3=0xD` 映射，L2 small-page 描述符为 `0x63F`（bit0 XN=1）。原 cave
-`0xC63EA4` 正落在这段里，**不重映射则第一次 `B.W` 就取指异常**，和跨页无关。
+CP 头表把 `0xC30000..0x10C6B84` 标成 `readonly_data`，引导区在原厂建表调用
+`file 0x4EC`（VA `0x1084EC`）处用 `mov r3,#0xD` 映射，L2 small-page 描述符
+`0x63F`（bit0 XN=1）。cave `0xC63EA4` 落在这段里，XN=1 时第一次 `B.W` 就取指异常。
 
-当前 spec 增加了两处引导期补丁，只放开 cave 覆盖的两页：
+当前 spec 把这一处改成 `mov r3,#0xF`：
 
 | id | 文件偏移 | 改动 |
 | --- | --- | --- |
-| `boot-remap-hook` | `0x000004F4` | `ldr r2,[r4,#0x13c]` → `bl 0xC65E00` |
-| `boot-remap-stub` | `0x00B5DE00` | 52 B ARM stub，调原建表函数 `0x108768` 把 `VA 0xC63000..0xC65000` 以 `r3=0xF` 重映射 |
+| `readonly-exec-flag` | `0x000004EC` | `0d 30 a0 e3` → `0f 30 a0 e3`（仅 XN 1→0，L2 `0x63F`→`0x63E`） |
 
-stub 位于 cave 零区尾部、handler 之后；全局唯一的 `bl 0x108070`
-（MMU 使能）在 `0x108728`，所以 stub 在 MMU 开启前执行，无需 TLB 同步。
-stub 保存 caller-saved 寄存器，从原 `[sp,#0xc]` 读当前 PA-base 选择值，
-调用建表函数后恢复寄存器、补回被替换的 `ldr`，再返回原流程。
+**形态 1 已废弃**：曾在 `0x4F4` 挂 stub、开机额外调一次原建表函数只重映射 cave 两页。
+真机实测该重映射未生效，调用 UIPC 补 RAM 时 CP panic。形态 1 依赖额外的建表调用、
+L2 表池分配和 PA-base 选择值，任一环节失真都不生效；形态 0 直接改原厂建表调用的
+标志位，无额外调用、无运行时状态，`0xD→0xF` 只翻转 XN、AP/缓存位不变。
 
-完整 spec：`work/a7c2_cp_patch_safe.json`，已同步到
-`Pilot/patch.a7c2.json` 的 `cp.patch`；补丁后 SHA-256
-`348bbbc1d5ba05dd6698bf58cff0be59275e5050475a622882826ff5f756b77d`（stock）；
-b14 基线 `30a59552…` 的补丁后 SHA 为 `c529c28af4fe684d971516b66d8c7adb122a69a2afd9f513ff2276dae6f9c740`，
-b24 基线 `f5a47758…` 为 `674fd8005f81bb3ca2a3112376f1f5c16db3f7e27417809f14754448403e86e3`。
-构建脚本：`work/build_a7c2_cp_patch_safe.py`；汇编码在
-`tmp/bootremap_hook.S` / `tmp/bootremap_stub.S`。仍未实机验证。
+代价：`readonly_data` 整段（约 4.5 MB）变为可执行。相机上没有需要防守的安全边界，可接受。
+
+完整 spec：三份变体对应的 SHA-256 补丁后值：
+
+- stock `60a9de1a…` → `58e7157524f910f292bed377d3d1666979b8c3102da6cab88e068f3c7e982ed6`
+- b24 `f5a47758…` → `42ea9bd331528283888637a42dcdc90aaa2ea9bf49f04de3bb846dda6bc0a408`
+- b14 `30a59552…` → `9b5290cda76e146c68e349ddf228123d386c4e4224a785c682f2ffd12345df31`
+
+构建脚本：`work/build_a7c2_cp_patch_adapt.py`；handler 由
+`build.sh` 生成（884 B）。仍未实机验证。
 
 ## AP 侧 DSO 文件名
 

@@ -93,9 +93,21 @@ def clean(session):
     print("CP staging removed: " + (", ".join(removed) if removed else "none"))
 
 
+def dump_image(session, out_path):
+    """Read the camera's current CP image to a local file (read-only)."""
+    image = session.read_path(CP_PATH)
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(image)
+    print(f"CP dump: {len(image)} bytes sha256={digest(image)} -> {out_path}")
+
+
 def run(session, spec, action, state_dir):
     if action == "clean":
         clean(session)
+        return
+    if action == "dump":
+        dump_image(session, state_dir)
         return
     image = session.read_path(CP_PATH)
     current = state(image, spec)

@@ -709,6 +709,7 @@ def main() -> int:
     group.add_argument("--cp-install", action="store_true", help="install configured CP patch")
     group.add_argument("--cp-restore", action="store_true", help="restore configured CP patch")
     group.add_argument("--cp-clean", action="store_true", help="remove recognized CP flash staging files")
+    group.add_argument("--cp-dump", action="store_true", help="read the camera's current CP image to a local file")
     parser.add_argument("--yes", action="store_true", help="required for write operations")
     parser.add_argument("--force", action="store_true", help="allow AP install/restore when patch windows differ from expected")
     parser.add_argument("--output-dir", type=Path, help="new directory for the AP preparation")
@@ -749,6 +750,12 @@ def main() -> int:
                     print("    More differences are listed in preflight-report.json")
         if not result["already_installed"]:
             print("Review preflight-report.json before choosing whether to install.")
+        return 0
+    if args.cp_dump:
+        import cp_flash
+        cr = load_transport(paths.transport_root)
+        with cr.Session(skip_hasp=True) as session:
+            cp_flash.dump_image(session, STATE_DIR / "cp-current-dump.bin")
         return 0
     if args.cp_check or args.cp_install or args.cp_restore or args.cp_clean:
         import cp_flash
