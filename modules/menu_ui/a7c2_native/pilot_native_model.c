@@ -48,6 +48,10 @@ void pilot_native_model_set_trace(void (*trace)(const char *, const char *))
 }
 
 static char module_labels[PILOT_MENU_ROWS][MENU_API_LABEL_MAX + 1u];
+/* Direct-page labels: the verified A7C II architecture exposes the page's
+ * rows at depth=1 (0x601 -> 0x642..).  Nested SUBMENU pages are not rendered
+ * by the native presenter, so per-row labels carry the module name here. */
+static char row_labels[MENU_API_NODE_LIMIT][MENU_API_LABEL_MAX + 1u];
 
 static int on_text(void *unused, menu_api_value *value)
 {
@@ -333,31 +337,39 @@ menu_api_status menu_example_initialize(void)
     push_def(defs, &count, MENU_EXAMPLE_PAGE, MENU_EXAMPLE_GROUP,
              MENU_API_PAGE, "Pilot Module");
 
-    /* Put modules first: the first confirm after opening the Pilot row must
-     * drill into a module, not land on the read-only version row. */
+    /* Verified A7C II architecture: the entry page's rows are exposed at
+     * depth=1 (0x601 -> 0x642..).  A nested SUBMENU page is NOT rendered by
+     * the native presenter -- every earlier attempt to drill into depth=2
+     * left the screen on the outer 0x2ca page.  Flatten the model: every
+     * actionable row is a direct child of the entry PAGE, with the module
+     * name folded into the label. */
+    /* The native detail page shows 7 rows per screen.  Keep the direct page
+     * to exactly that many actionable rows so it renders in one screen. */
     if (module_count > PILOT_MENU_ROWS)
         module_count = PILOT_MENU_ROWS;
     for (i = 0; i < module_count; ++i) {
-        uint32_t module_id = (uint32_t)(PILOT_ID_FIRST_MODULE + i);
+        if (count >= 7u) break;
         PilotUiOption *options;
         size_t option_count;
         struct pilot_option_binding *binding;
+        const char *mod = module_labels[i][0] ? module_labels[i] : "Module";
 
-        /* The module row is a container: confirm drills into its options. */
-        push_def(defs, &count, module_id, MENU_EXAMPLE_PAGE,
-                 MENU_API_SUBMENU,
-                 module_labels[i][0] ? module_labels[i] : "Module");
         if (count >= MENU_API_NODE_LIMIT ||
             option_binding_count >= MENU_API_NODE_LIMIT ||
             next_id >= MENU_API_NODE_LIMIT)
             break;
 
+        /* One Enable toggle per module, directly on the entry page. */
         binding = &option_bindings[option_binding_count];
         memset(binding, 0, sizeof(*binding));
         binding->module_index = i;
         binding->enable_toggle = 1;
-        def = push_def(defs, &count, next_id++, module_id,
-                       MENU_API_BOOL, "Enable");
+        {
+            size_t label_index = count;
+            snprintf(row_labels[label_index], MENU_API_LABEL_MAX, "%.48s: Enable", mod);
+            def = push_def(defs, &count, next_id++, MENU_EXAMPLE_PAGE,
+                           MENU_API_BOOL, row_labels[label_index]);
+        }
         if (!def)
             break;
         def->userdata = binding;
@@ -379,7 +391,7 @@ menu_api_status menu_example_initialize(void)
                 kind = MENU_API_ACTION;
             else
                 continue;
-            if (count >= MENU_API_NODE_LIMIT ||
+            if (count >= 7u ||
                 next_id >= MENU_API_NODE_LIMIT ||
                 option_binding_count >= MENU_API_NODE_LIMIT)
                 break;
@@ -392,10 +404,15 @@ menu_api_status menu_example_initialize(void)
             memset(binding, 0, sizeof(*binding));
             binding->option = option;
             binding->module_index = i;
-            def = push_def(defs, &count, next_id++, module_id, kind,
-                           kind == MENU_API_ACTION && option->action_text
-                               ? option->action_text
-                               : (option->label ? option->label : "Option"));
+            {
+                const char *text = kind == MENU_API_ACTION && option->action_text
+                                       ? option->action_text
+                                       : (option->label ? option->label : "Option");
+                size_t label_index = count;
+                snprintf(row_labels[label_index], MENU_API_LABEL_MAX, "%.48s: %.48s", mod, text);
+                def = push_def(defs, &count, next_id++, MENU_EXAMPLE_PAGE,
+                               kind, row_labels[label_index]);
+            }
             if (!def)
                 break;
             def->userdata = binding;
@@ -421,21 +438,27 @@ menu_api_status menu_example_initialize(void)
         }
     }
 
-    def = push_def(defs, &count, MENU_EXAMPLE_READONLY, MENU_EXAMPLE_PAGE,
-                   MENU_API_READONLY, "Version");
-    if (def)
-        def->get = on_text;
-    def = push_def(defs, &count, PILOT_ID_OVERLAY, MENU_EXAMPLE_PAGE,
-                   MENU_API_BOOL, "Overlay");
-    if (def) {
-        def->get = overlay_get;
-        def->set = overlay_set;
-        def->format = bool_format;
+    if (count < 7u) {
+        def = push_def(defs, &count, MENU_EXAMPLE_READONLY, MENU_EXAMPLE_PAGE,
+                       MENU_API_READONLY, "Version");
+        if (def)
+            def->get = on_text;
     }
-    def = push_def(defs, &count, PILOT_ID_REFRESH, MENU_EXAMPLE_PAGE,
-                   MENU_API_ACTION, "Refresh");
-    if (def)
-        def->action = refresh_action;
+    if (count < 7u) {
+        def = push_def(defs, &count, PILOT_ID_OVERLAY, MENU_EXAMPLE_PAGE,
+                       MENU_API_BOOL, "Overlay");
+        if (def) {
+            def->get = overlay_get;
+            def->set = overlay_set;
+            def->format = bool_format;
+        }
+    }
+    if (count < 7u) {
+        def = push_def(defs, &count, PILOT_ID_REFRESH, MENU_EXAMPLE_PAGE,
+                       MENU_API_ACTION, "Refresh");
+        if (def)
+            def->action = refresh_action;
+    }
 
     status = menu_api_enter(&registry);
     if (status != MENU_API_OK)

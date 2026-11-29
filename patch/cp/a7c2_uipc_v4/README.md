@@ -115,3 +115,38 @@ stub 保存 caller-saved 寄存器，从原 `[sp,#0xc]` 读当前 PA-base 选择
 `ef9b208441e8ee6858051a52bff9c6a13d4fafd1b35699f7939473a4cc4a6046`。
 构建脚本：`work/build_a7c2_cp_patch_safe.py`；汇编码在
 `tmp/bootremap_hook.S` / `tmp/bootremap_stub.S`。仍未实机验证。
+
+## AP 侧 DSO 文件名
+
+A7 C II 现在也使用通用文件名 `/usr/lib/pilot.so`，不再使用
+`pilot_a7c2.so`；机型的身份隔离由导出符号 `pilot_a7c2_v1_marker` /
+`pilot_module_model_a7c2` 完成，与文件名无关。AP island slot `0x400`
+写入的是 `/usr/lib/pilot.so`。
+
+因此 AP 刷写必须用 A7 C II 专用 writer：
+
+```sh
+PILOT_CC=aarch64-linux-gnu-gcc bash patch/build_pilot_ap_flash_a7c2.sh
+```
+
+产物 `patch/pilot_ap_flash_a7c2.so` 内部写 `/usr/lib/pilot.so`，结果头是
+`A7C2PILOTFLASH\n`。通用 `patch/pilot_ap_flash.so` 写 `/usr/lib/pilot.so`
+但回 `A6700PILOTFLASH\n`，用于 A6700，不能用于 A7 C II map。
+
+`prepare-ap` / `flash install` 都要显式传这个 writer：
+
+```sh
+python tools/pilot.py flash prepare-ap --map .\patch.a7c2-b14.json \
+  --pilot .\build\pilot_a7c2.so \
+  --writer .\patch\pilot_ap_flash_a7c2.so \
+  --output-dir .\ap-plan-pilotso
+
+python tools/pilot.py flash install --map .\patch.a7c2-b14.json \
+  --pilot .\ap-plan-pilotso\pilot.so \
+  --writer .\ap-plan-pilotso\pilot_ap_flash.so --yes
+```
+
+改文件名后 AP 目标 SHA 变为 `2ae5a9f017a08bc39f3fbabf42943ed31f72f443025846023375868a6d4a578b`
+（stock 基线）；FL23 profile 的目标 SHA 为
+`2ec08f52e85cae8bcf008e0a848b5f0408c9959173b3b50c88bf674a0f01a041`。
+以 `preflight-report.json` 实际输出为准。CP 补丁不受影响。

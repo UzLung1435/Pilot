@@ -106,7 +106,7 @@ mkdir -p "$(dirname "$OUT")"
 
 OBJECTS=("$TMP/menu_ui.o")
 if [ "$MODEL" = "a7c2" ]; then
-    for native_src in menu_api.c pilot_native_model.c a7c2_201_menu.c; do
+    for native_src in menu_api.c pilot_native_model.c a7c2_201_menu.c video_menu_bridge.c; do
         obj="$TMP/${native_src%.c}.o"
         # shellcheck disable=SC2086
         "$CC" -std=c11 -O2 -march=armv8-a -mno-outline-atomics \

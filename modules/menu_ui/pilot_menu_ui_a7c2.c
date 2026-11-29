@@ -399,7 +399,7 @@ static void *pilot_set_string_rid_hook(void *self, uint32_t rid)
     return orig(self, rid);
 }
 
-static int install_set_string_hook(void)
+static int __attribute__((unused)) install_set_string_hook(void)
 {
     uintptr_t got = 0;
     set_string_rid_fn hook = pilot_set_string_rid_hook;
@@ -592,7 +592,7 @@ __attribute__((unused)) static int install_menu_item_hook(void)
             (unsigned long long)want);
     return 0;
 }
-static int install_view_string_hook(void)
+static int __attribute__((unused)) install_view_string_hook(void)
 {
     static const uint32_t prologue[4] = {
         0xA9AD7BFDu, /* stp x29, x30, [sp, #-0x130]! */
@@ -1131,7 +1131,7 @@ static void pilot_open_screen_hook(void *self, void *target, void *from,
         g_orig_open_screen(self, target, from, restore, a5, a6);
 }
 
-static int install_native_menu(void)
+static int __attribute__((unused)) install_native_menu(void)
 {
     uintptr_t slot = 0;
     uintptr_t hook = (uintptr_t)&pilot_open_screen_hook;
@@ -1205,7 +1205,7 @@ int pilot_a7c2_module_set_disabled(size_t index, int disabled)
 
 /* Static text for the Pilot rows.  Real values are refreshed later, once
  * the menu screen tells us which row it is painting. */
-static void seed_texts(void)
+static void __attribute__((unused)) seed_texts(void)
 {
     size_t i;
 
@@ -1275,6 +1275,25 @@ static void *worker(void *arg)
         log_msg("view_string hook NOT installed");
 #else
     log_msg("view_string hook disabled at build time");
+#endif
+#ifdef PILOT_A7C2_VMENU_BRIDGE
+    /* Validation build: in addition to the preserved Pilot entry, take over a
+     * native setting page (opengate style) so the firmware renders our labels
+     * natively.  Installed after setString hook so our vmenu text hook chains
+     * behind the Pilot one; the two RID ranges do not overlap. */
+    {
+        extern int pilot_vmenu_install(unsigned long base);
+        extern uint32_t pilot_vmenu_label_rid(unsigned int i);
+        extern const char *pilot_vmenu_label_text(unsigned int i);
+        extern unsigned int pilot_vmenu_label_count(void);
+        int brc = pilot_vmenu_install((unsigned long)g_appfw_base);
+        log_msg("vmenu bridge install rc=%d", brc);
+        if (brc == 0) {
+            for (unsigned int i = 0; i < pilot_vmenu_label_count(); ++i)
+                rid_text_set(pilot_vmenu_label_rid(i), pilot_vmenu_label_text(i));
+            log_msg("vmenu labels registered via rid_text");
+        }
+    }
 #endif
 
     register_options();

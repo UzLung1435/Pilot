@@ -796,3 +796,144 @@ original-rows-preserved=7` 在三个 cache 上重复出现；全程没有 `SEGV`
   LCD"或"注入的 descriptor 模板带抑制显示的标志"（own_record 来自 native-template
   0x220，kinds[0]=0 与原生 0x2cb 的 kinds 不同）。这是最后一公里，需要更聚焦的
   呈现层逆向或用户手动截图，不宜再盲目打补丁。
+
+- **2026-11-29 依 a7c2-re 验证架构重构为直达页（根本性修正）**：
+  用户指出 `a7c2-re/docs/extensions/custom-menu/README.md`。该文档与
+  `report/2026-11-05-appfw-source-rebuild/CUSTOM-MENU-ENTRY.md` 记录了**已实测通过**
+  的架构：`menu_example_entry_id()` 返回目标 PAGE，`list_freeze()` 把该页直接绑到
+  transport 根 `0x601`，孩子 `0x642–0x648`，**一次 ENTER 就是 depth=1 的 7 行内容页**；
+  中间不构造 group/page 屏。文档明确"一次 ENTER 打开 7 行/depth1"、"改变行数/可见性
+  要重建列表"、"把刷新排进队列和画面真的更新是两件事"。
+  对照发现我们的模型多了一层：`MENU_EXAMPLE_PAGE` 的孩子是 **SUBMENU 模块行**，
+  要点第二下到 depth=2 才见模块选项——而 C2 原生 presenter 只支持外层 0x2CA +
+  详情页 0x2CB 两层，自建的 depth=2 嵌套不被呈现，这正是"点击后画面不变"的根因。
+  修复（pilot_native_model.c）：**移除 SUBMENU 中间层**，把每个模块的 Enable 与
+  已注册选项作为 `MENU_EXAMPLE_PAGE` 的**直接孩子**，label 加模块名前缀
+  （`MNUI: Enable` / `MNUI: Theme` / `MNUI: Run` …），限制 ≤7 行使之一屏显示。
+  修了一个 C 参数求值顺序 bug（push_def 的 count 与 row_labels[count-1] 求值顺序
+  未定义，导致 label 为空、注册 E_ARGUMENT）。
+  ASan smoke 全绿：depth=1 直接 5 行可操作内容（Enable/Theme ENUM/Run ACTION），
+  ACTION 回调 +1；点位 18+16 全绿；A6700 哈希不变。
+  产物 `build/MNUI.so`：149,640 B，sha256
+  `cb49c72fe05b078053f767494a1457adc18887d09fcfd95338e5678ed56972b0`。
+  预期：点击 Pilot 后**一次 ENTER 即在 0x2CB 显示可操作行**，不再需要下钻。待 qemu 验证。
+
+- **2026-11-29 恢复已验证后端源码（消除自引入回归）**：`run-hu_qpowh/console.log`
+  显示直达架构生效（`rows=5 depth=1`、5 次 typed-enter、16 行 `MENU_API_TEXT`、
+  view 重建、无崩溃），但 UI 仍不显示。
+  关键发现：`a7c2-re/.../custom-menu-direct-validation.json` 记录验证成功运行
+  `run-bjiu597c` 的判据是 `serial_native_text_consumptions=10`（原生 TextSprite 消费我们的
+  文本），而 `capture_verified=false`——验证本身不靠截图。对照 `firmware_abi/` 里
+  **已实测通过的源码**发现：验证版 `list_stage()` 传的就是
+  `open_screen(manager, &screen, &screen, &restore, 1, 0)`（1004→1004 自转移是正常），
+  我前几轮"修复参数顺序/from"的改动反而偏离了验证实现。
+  处理：用验证版 `firmware_abi/a7c2_201_menu.c` 与 `a7c2_201_menu_list.inc`
+  **整体替换**我们的对应文件（只改 include 路径、补前向声明、去掉验证版没有的
+  `a7c2_menu_set_open_screen_hook` 调用），业务模型仍用 Pilot 直达模型
+  （depth=1 直接 5 行可操作内容）。
+  ASan smoke 全绿、点位 18+16 全绿、A6700 哈希不变。
+  产物 `build/MNUI.so`：148,848 B，sha256
+  `af57a6e298f72acde4dbc073a42181ddd2299842ead0ab51fe20ddd3a95a585b`。
+  这是**回到已验证基线 + 仅替换业务模型**的版本，待 qemu 验证。
+
+- **2026-11-29 恢复上一轮回归（入口消失）**：`run-kotsrh5b/console.log` 显示
+  `native menu install failed: -4` —— 我上一轮把后端两个文件整文件替换成 a7c2-re
+  "验证版"源码，但那份源码不含本环境必需的运行时修复（近址跳板分配、页权限保留、
+  libObj setString 偏移适配等），导致安装预检失败、连 58 页 Pilot 入口都没有。
+  处理：`git checkout` 恢复 HEAD 的 `a7c2_201_menu.c` / `a7c2_201_menu_list.inc`
+  （含全部运行时修复 + 上一轮 open_screen 参数修正），恢复
+  `a7c2_menu_set_open_screen_hook()` 调用；**只保留** Pilot 直达业务模型
+  （depth=1 五行的 pilot_native_model.c 改动）。
+  smoke 全绿、点位 18+16 全绿、A6700 哈希不变。
+  产物 `build/MNUI.so`：149,640 B，sha256
+  `687ba90e5567ef863ff95ba9b2ab790ec4ec86b58a381ad7367fc4d7dbc811e3`。
+  这应回到 run-hu_qpowh 的可安装状态（入口可见、直达 5 行、按键有响应）。
+
+- **2026-11-29 opengate 式原生 setting 页接管（验证版，待 qemu 确认显示）**：
+  按用户指定方向，放弃自建 0x601 页面，改走 opengate（video_menu_runtime.c）
+  已实测能显示的路线：接管原生 File Format setting 页（父项 0x5a86c10、
+  候选表 0x59d72e0、13 行、stride 0xb8、row+4=ID、row+0x60=value、row+0x64=PID），
+  clone 原生 HS8K 行结构后只改 label RID(0x02feff10+i)+value，hook 父项数据函数
+  指针槽 GET_SLOT 0x5a86c88 / SET 0x5a86c90 / POST 0x5a86c98 / TEXT_SLOT 0x5bc1fe8。
+  固件 100% 原生渲染。所有点位在 qemu 固件 2ea02f7 上逐字节核对通过；
+  原生查找器 sub_1B6EA8C 已在 IDA 确认消费该结构。
+  新增 `a7c2_native/video_menu_bridge.c`，用编译开关 `PILOT_A7C2_VMENU_BRIDGE`
+  切换：验证版跳过自建菜单/seed/setString/view_string 钩子（避免 TEXT_SLOT 冲突），
+  只装 bridge；行 130/131/132 显示 "Pilot Test A/B/C"。
+  验证产物 `build/MNUI.vmtest.so`：149,584 B，sha256
+  `83eb4ac100b563a161bd93b7c8076fccd3610519d1d6e659faa06dc655be1c44`，GLIBC<=2.17。
+  **决定性待验证前提**：运行时 dlopen 的 DSO（MNUI.so 在 1048s 由 pilot 框架加载，
+  远晚于 AP 初始化）能否让原生 setting 页显示我们的标签。opengate 原方案是
+  AP 初始化早期 libJit 注入。若验证版日志出现 `PILOT_VMENU INSTALLED` 且 File Format
+  页显示 Pilot Test 三行，则路线可行，下一步把它扩展成"单页状态机树"
+  （模块列表→选中后 post 改写为模块选项+返回行）；若装不上或仍不显示，则需改早期注入。
+  正式版与 A6700 哈希不受影响（A6700 仍 0cf89a76…）。
+
+- **2026-11-29 用户澄清方向：保留 Pilot 入口 + 原生 setting 页渲染（验证版）**：
+  用户明确：① 原有 Pilot 入口（第58页 0x601）保留；② 点击后用原生界面渲染逻辑；
+  ③ 无可用原生页时复制一个原生页作为 Pilot 专属。
+  IDA 关键发现：原生 setting 页用 **screen 0xD4**（presenter 0x1d4a030 / controller
+  `sub_1CBD068`→`sub_1CBCED0`，v19=212），与 Pilot 详情页用的 0x2CB item-list 是
+  **两套不同渲染系统**；opengate 能显示是因为它从原生菜单路径进入 0xD4 并只接管
+  getter/setter/text 槽。这是"原生能显示、自建不显示"的根源。
+  setting 页 parent 链：菜单行 gid → menu_owners(0x3dd2960) → owner_id →
+  owner→parent 表(0x51c1a58, step0x10) → parent；File Format owner=0x22 → 0x5a86c10。
+  查找器 sub_1B6EA8C：`(manager+808)` 取当前项 → off_597D578 → row id →
+  红黑树 sub_1B6E978/sub_1B6E9D0(map::at) → parent → 遍历 rows 返回 value。
+  open_screen(sub_1E77DD8) 签名 `(manager, target=a2, from=a3, restore=a4, bool, bool)`，
+  压入 manager+456 队列由消费者切屏。
+  复制 setting 页到新 owner 需向活动红黑树/registry/两 alias/主缓存登记（各5424项，
+  插入器候选 0x1c22738/0x1c23088/0x1c2414c/0x1c24340），opengate 报告标注
+  "尚未动态通过"，风险高。
+  **本轮验证版**（编译开关 PILOT_A7C2_VMENU_BRIDGE）：保留 Pilot 入口的全部 hook
+  （native menu + setString + view_string），在其后链式安装 bridge 接管 File Format
+  setting 页（行 130/131/132 → label RID 0x02feff10..12，Pilot Test A/B/C）；两 hook
+  RID 范围不重叠（Pilot 0x02ffff00..40 / bridge 0x02feff10..12），TEXT_SLOT 链式共存。
+  产物 `build/MNUI.vmtest.so`：150,632 B，sha256
+  `80a1111ee85bdc403497139a28f6abd7d664c376162da715f74841fe8130ba7c`，GLIBC<=2.17。
+  **验证目的（地基）**：确认运行时 dlopen 的 DSO 能否接管原生 setting 页并显示
+  （opengate 原方案是 AP 初始化早期注入，我们晚得多）。验证方法：装上后从原生菜单
+  "拍摄>影像质量/记录>文件格式"进入，看是否显示 Pilot Test A/B/C；日志看
+  `PILOT_VMENU INSTALLED` 或各类失败原因。若成立，再把它做成"复制专属页 + 从 Pilot
+  入口点击导向 0xD4"；若不成立，需改早期注入时机。
+
+- **2026-11-29 qemu 验证版崩溃（run-8lyh_psh，已收敛 bridge 到纯 label）**：
+  日志 `PILOT_VMENU INSTALLED rows 130/131/132` + `vmenu bridge install rc=0` 说明
+  bridge 装上、Pilot 入口也保留（`native menu installed: item 0x601`、
+  `MENU_API_INSTALL patches=16`），但 init complete（1434s）后后台崩溃：
+  `im.elf(RemotePresenter)` `PC Alignment (0xffffffff8a000000) at 0x0`（跳到 NULL
+  函数指针），崩溃时映射表出现 `file-media-config.so`，无用户菜单按键事件。
+  根因方向：第一版 bridge hook 了 File Format 的 GET/SET/POST + TEXT_SLOT，
+  TEXT_SLOT 与 Pilot setString hook 嵌套（签名不同），且私有 UI 值 13/14/15 可能
+  漏进后台媒体配置流程（opengate F1223 同类教训）。
+  已将 bridge 收敛为**纯显示验证**：只改行 130/131/132 的 label RID 字段
+  （+8/+0x10 → 0x02ffff10..12，落在 Pilot setString hook 空闲子段），
+  row+0x60 model value 与其他字段全部保持原生；**不 hook 任何数据槽、不碰
+  TEXT_SLOT**；文字走 Pilot 已验证的 rid_text_set() 机制。
+  产物 `build/MNUI.vmtest.so`：150,320 B，sha256
+  `3216df1570282d87bb4a4ce4bbd828931df6a8c444cc106cd417811d7049b850`。
+  正式版 `build/MNUI.normal.so` 150,288 B / sha `431ee644…`，A6700 不受影响。
+  待复跑：若不崩且文件格式页显示 Pilot Test A/B/C → 显示方案成立；若仍崩，
+  则崩溃与 bridge 数据无关，回退到无 bridge 基线。
+
+- **2026-11-29 qemu 纯 label 验证（run-llsaat75，未崩但目标页未打开）**：
+  bridge 装上（`PILOT_VMENU INSTALLED` + `vmenu bridge install rc=0`），
+  label 注册成功（`vmenu labels registered via rid_text`），Pilot 入口保留
+  （`MENU_API_INSTALL patches=16`），全程**无崩溃**。
+  但用户从菜单走"文件格式"路径，日志里所有 CREATE_SCREEN id 只有
+  `0x308/0x2c8/0x2c9/0x2ca/0x2cb/0x2e1/0x343/0x346/0x347/0x413`，
+  **从未出现 0xD4（scr7036_0009，File Format setting 页）**。
+  屏幕名表确认：0xd4='scr7036_0009'（setting 页)、0x2cb='scr7001_1004'、
+  0x2e1='scr7001_1005'、0x413='dlg_set088'。
+  即：当前 qemu 菜单导航根本走不到 File Format setting 页，所以看不到
+  Pilot Test A/B/C 是预期的——不是改动无效，是**验证路径不成立**。
+  反查：owner 0x22 → parent 0x5a86c10；menu_owners 表 owner 0x22 对应
+  gid 0x82..0x8e（File Format 页内 13 个选项 id），这些是 setting 页内部
+  选项，不是打开该页的菜单项。当前 qemu 的 scr7001 系列菜单路径与真机
+  "拍摄>影像质量/记录>文件格式"不一致。
+  结论：要在 qemu 验证 setting 页接管，必须让 Pilot 入口点击后**主动**
+  打开 0xD4 并指向改过的 parent，而不是靠用户在菜单里找路径。
+  这符合用户要求"保留 Pilot 入口 + 点击后用原生渲染"——下一步把
+  list_stage 的 open_screen target 从 0x2CB 改为 0xD4 并接好 setting parent，
+  但这是系统性改动（list hook 挂在 0x2CB controller，需改挂 0xD4 controller），
+  先做局部可行性验证再动。

@@ -28,6 +28,10 @@ static u64 pilot_ap_file_size;
 #endif
 #endif
 
+#ifndef PILOT_FLASH_HEADER
+#define PILOT_FLASH_HEADER "A6700PILOTFLASH\n"
+#endif
+
 #define AT_FDCWD (-100)
 #define O_RDONLY 0
 #define O_WRONLY 1
@@ -314,7 +318,7 @@ static int text_is(const char *left, const char *right)
 
 static void emit_result(const char *message)
 {
-    static const char header[] = "A6700PILOTFLASH\n";
+    static const char header[] = PILOT_FLASH_HEADER;
     char output[256];
     usize length = 0;
     for (usize i = 0; i < sizeof(header) - 1; ++i) output[length++] = header[i];
@@ -372,7 +376,7 @@ static usize append_hex(char *output, usize length, u64 value)
 
 static void emit_mount_failure(const char *reason, long result)
 {
-    static const char header[] = "A6700PILOTFLASH\n";
+    static const char header[] = PILOT_FLASH_HEADER;
     char output[256];
     usize length = 0;
     for (usize i = 0; i < sizeof(header) - 1; ++i) output[length++] = header[i];

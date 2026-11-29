@@ -7,3 +7,4 @@ __pycache__/
 /local/
 /private/
 /modules/menu_ui/ida_tools/*
+/ap-*/
