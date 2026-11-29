@@ -42,7 +42,7 @@ Pilot 是一个面向索尼相机固件的扩展框架，为模块提供非 Jiri
 | 机型 | 固件 | 补丁映射 | 常驻 DSO / 模块标记 | 状态 |
 |---|---|---|---|---|
 | Sony ILCE-6700 | 2.00 | `patch.a6700.json` | `pilot.so` / `pilot_module_model_a6700` | 实机验证 |
-| Sony ILCE-7CM2（A7C II） | 2.01 | `patch.a7c2.json` | `pilot_a7c2.so` / `pilot_module_model_a7c2` | 离线适配完成；画布模块已在 qemu 实测，菜单项受 id 限制未打通 |
+| Sony ILCE-7CM2（A7C II） | 2.01 | `patch.a7c2.json` | `pilot_a7c2.so` / `pilot_module_model_a7c2` | 已实机测试，但CP补丁仍有小bug |
 
 A7C II 的固件依据、注入岛重定位、四个补丁窗口与未验项见 [A7C II 适配说明](docs/A7C2-PORT.md)。
 适配的当前状态（哪些已实测、哪些只差实现、哪些仍是猜测）见 [A7 C II 进度快照](docs/A7C2_PROGRESS.md)。
