@@ -35,11 +35,13 @@ Pilot 按机型隔离构建与加载：模块必须与框架用同一个 `PILOT_
 | 机型 | 构建 | 覆盖内容 |
 | --- | --- | --- |
 | ILCE-6700 | `PILOT_MODEL=a6700`（默认） | 全部：画布、文本槽、触摸/DISP、CP 传感器、Live View 示波器 |
-| ILCE-7CM2 | `PILOT_MODEL=a7c2` | 画布绘制 + 自建渲染层（`a7c2_host.c`） |
+| ILCE-7CM2 | `PILOT_MODEL=a7c2` | 画布、五视图示波器、伪色、触摸拖动、双击切视图、长按切伽马（自建渲染层 `a7c2_host.c` + `a7c2_scope.c`） |
 
-A6700 的 `canvas_core.c` / `canvas_text.c` / `canvas_panel.c` 使用的 appFw.so GOT 槽位（帧回调、触摸、DISP 键）与 DISP 模式 BSS 偏移都是在 ILCE-6700 2.00 上定位的，`canvas_cp_sensors.c` 的 CP RAM OPD 表、镜头信息、WB 增益与几何地址同样是 A6700 专用；A7 C II 地址不同且部分设施不存在，所以 A7C2 构建只链接 `pilot_canvas.c`、`canvas_core.c`、`a7c2_host.c` 三个源文件。
+A6700 的 `canvas_core.c` / `canvas_text.c` / `canvas_panel.c` 使用的 appFw.so GOT 槽位（帧回调、触摸、DISP 键）与 DISP 模式 BSS 偏移都是在 ILCE-6700 2.00 上定位的，`canvas_cp_sensors.c` 的 CP RAM OPD 表、镜头信息、WB 增益与几何地址同样是 A6700 专用；A7 C II 地址不同且部分设施不存在，所以 A7C2 构建只链接 `pilot_canvas.c`、`canvas_core.c`、`canvas_cp_sensors.c`、`a7c2_host.c`、`a7c2_scope.c` —— 其中 `canvas_cp_sensors.c` 的 OPD 表地址已换成 A7 C II 的 `0x01651738`（推导过程见 `A7C2_CP_NOTES.md` §3），镜头信息与几何地址仍是 A6700 的值，读失败时只是不显示焦距，不影响波形。
 
-A7 C II 没有可复用的 Live View widget（A6700 由 `menu_ui` 的 `pilot_lv_text_widget.inc` 递入），因此 `a7c2_host.c` 自己用 `WidgetSystem::createLayer` 建渲染层与 widget，再绑定 canvas。详见 [`A7C2_FEASIBILITY.md`](A7C2_FEASIBILITY.md)。
+A7 C II 没有可复用的 Live View widget（A6700 由 `menu_ui` 的 `pilot_lv_text_widget.inc` 递入），因此 `a7c2_host.c` 自己用 `WidgetSystem::createLayer` 建渲染层与 widget，再绑定 canvas；`a7c2_scope.c` 是 `canvas_scope_widget.c` 的渲染部分，去掉 `PilotPanel` 依赖后由宿主直接调用，五个视图与配色同 A6700 一致。详见 [`A7C2_FEASIBILITY.md`](A7C2_FEASIBILITY.md) 与 [`A7C2_CP_NOTES.md`](A7C2_CP_NOTES.md)。
+
+A7 C II 上的交互与 A6700 不同（没有 DISP 虚拟页）：**双击**画布切换视图（RGB Parade / LUMA 波形 / RGB 叠加 / 直方图 / 伪色），**长按**（>800 ms 且不移动）在 Rec.709 与 S-Log3 之间切换伽马，**拖动**移动整个画布。画布只在主界面（screen `0x343`）显示，进菜单或子屏幕自动隐藏。
 
 **卡上文件名必须是 8.3**：相机 `Fsys` 只认 8.3 短名，`pilot_canvas.so`（16 字符）无法打开，A7 C II 请用 `CANVAS.so`（`modules.txt` 里写 `"CANVAS.so"`，扩展名必须小写）。
 

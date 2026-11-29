@@ -73,6 +73,20 @@ static void host_mirror(const char *fmt, ...)
 PilotStatus pilot_canvas_commit_v1(PilotCanvas *c);
 PilotStatus pilot_canvas_bind_widget_v1(PilotCanvas *c, void *widget);
 
+/* Implemented in a7c2_scope.c: the same five views the A6700 backend draws,
+   fed by the CP metering grid instead of a PilotPanel. */
+void a7c2_scope_set_frame(const PilotOpdFrame *f);
+void a7c2_scope_invalidate(void);
+void a7c2_scope_set_hud(const char *text);
+void a7c2_scope_render(PilotCanvas *c);
+int a7c2_scope_view(void);
+const char *a7c2_scope_view_title(void);
+void a7c2_scope_cycle_view(void);
+int a7c2_scope_gamma(void);
+void a7c2_scope_cycle_gamma(void);
+int a7c2_scope_wb_calib(void);
+void a7c2_scope_cycle_wb(void);
+
 /* sub_17CCF6C 在 UI 启动时把第一个全局层指针写在这里。 */
 #define APPFW_BSS_FIRST_LAYER 0x5F66BF0ull
 
@@ -204,13 +218,11 @@ static int host_create_widget(void)
 static int g_widget_x;
 static int g_widget_y;
 
-/* Double tapping the canvas cycles through the demo views; there is no DISP
-   key wire-up on A7 C II yet, and a tap target is easier to hit anyway. */
-static int g_view;
-#define HOST_VIEW_COUNT 3
+/* Double tap cycles the scope view, long press toggles the gamma curve: there
+   is no DISP key wire-up on A7 C II, and a tap target is easier to hit. */
 
-/* Latest metering-grid frame read from CP RAM (valid only when g_opd_ok). */
-static PilotOpdFrame g_opd_frame;
+/* Set once the first metering-grid frame arrives; until then the scope shows a
+   "NO OPD" placeholder so a blank canvas never looks like a bug. */
 static int g_opd_ok;
 
 /* Last controller screen whose getter ran; 0 means "nothing observed yet".
@@ -233,83 +245,43 @@ static int host_menu_visible(void)
 
 static void host_draw(PilotCanvas *c, int tick)
 {
-    char line[32];
-    int x;
+    char line[48];
+    static int logged;
 
-    pilot_canvas_clear_v1(c, 0xFF101418u);
     if (host_menu_visible()) {
         /* A menu screen owns the display; leave it alone. */
+        pilot_canvas_clear_v1(c, 0xFF101418u);
         pilot_canvas_commit_v1(c);
         return;
     }
-    pilot_canvas_draw_grid_v1(c, 8, 9, 5, 0xFF203040u);
 
     /* The metering grid lives in CP RAM and is read through /dev/pcidma, which
        needs no CP-side patch.  Poll it every third frame: a frame is 11 KiB
        spread over three DMAs, cheap enough but not free. */
     if ((tick % 3) == 0) {
-        static int logged;
-        int ok = canvas_cp_read_opd(&g_opd_frame, SCOPE_GAMMA_REC709, 1);
+        PilotOpdFrame frame;
+        int ok = canvas_cp_read_opd(&frame, a7c2_scope_gamma(),
+                                    a7c2_scope_wb_calib());
 
-        g_opd_ok = ok && g_opd_frame.valid;
+        if (ok && frame.valid) {
+            a7c2_scope_set_frame(&frame);
+            g_opd_ok = 1;
+        }
         if (!logged) {
             logged = 1;
-            hlog("HOST a7c2: opd read=%d valid=%d %ux%u",
-                 ok, g_opd_ok, (unsigned)g_opd_frame.cols,
-                 (unsigned)g_opd_frame.rows);
+            hlog("HOST a7c2: opd read=%d valid=%d %ux%u gamma=%d",
+                 ok, frame.valid, (unsigned)frame.cols, (unsigned)frame.rows,
+                 a7c2_scope_gamma());
         }
     }
+    if (!g_opd_ok)
+        a7c2_scope_invalidate();
 
-    switch (g_view % HOST_VIEW_COUNT) {
-    case 0:
-        if (g_opd_ok && g_opd_frame.cols > 0u) {
-            unsigned cols = g_opd_frame.cols;
-            int span = HOST_W / (int)cols;
+    snprintf(line, sizeof(line), "%d,%d V%d", g_widget_x, g_widget_y,
+             a7c2_scope_view() + 1);
+    a7c2_scope_set_hud(line);
 
-            if (span < 2)
-                span = 2;
-            for (x = 0; x < (int)cols; ++x) {
-                int y = g_opd_frame.y[0][x];
-                int py = 24 + (255 - y) * (HOST_H - 52) / 255;
-
-                pilot_canvas_fill_rect_v1(c, x * span, py, span, 2,
-                                          0xFF40E0A0u,
-                                          PILOT_CANVAS_BLEND_NONE);
-            }
-        } else {
-            for (x = 0; x < HOST_W; ++x) {
-                int phase = (x * 2 + tick * 6) % 240;
-                int y = phase < 120 ? phase : 240 - phase;
-
-                pilot_canvas_fill_rect_v1(c, x, 20 + y, 1, 2, 0xFF40E0A0u,
-                                          PILOT_CANVAS_BLEND_NONE);
-            }
-        }
-        break;
-    case 1:
-        for (x = 0; x < 32; ++x) {
-            int h = ((x * 37 + tick * 3) % 90) + 10;
-
-            pilot_canvas_fill_rect_v1(c, 8 + x * 18, HOST_H - 24 - h, 14, h,
-                                      0xFF40A0E0u, PILOT_CANVAS_BLEND_NONE);
-        }
-        break;
-    default:
-        break; /* grid only */
-    }
-
-    /* OSD text needs no TextSprite: canvas_core draws it as RECT runs from its
-       own 5x7 font, so it works on the A7 C II host widget unchanged.  The
-       font covers 0-9 A B C D E F G H I L M N O P R S T U V W X Y m x . : - %
-       only -- anything else advances the cursor and draws nothing. */
-    snprintf(line, sizeof(line), "A7C2 %d %d", g_widget_x, g_widget_y);
-    pilot_canvas_draw_osd_text_v1(c, 4, 4, 2, 0xFFFFFFFFu, 0x00000000u, line);
-    snprintf(line, sizeof(line), "VIEW %d", g_view % HOST_VIEW_COUNT + 1);
-    pilot_canvas_draw_osd_text_v1(c, HOST_W - 84, 4, 2, 0xFFFFE080u,
-                                  0x00000000u, line);
-    snprintf(line, sizeof(line), "TICK %d", tick & 0xFF);
-    pilot_canvas_draw_osd_text_v1(c, 4, HOST_H - 20, 2, 0xFFC0D0E0u,
-                                  0x00000000u, line);
+    a7c2_scope_render(c);
     pilot_canvas_commit_v1(c);
 }
 
@@ -378,6 +350,8 @@ static int g_touch_y;
 static int g_drag_active;
 static int g_drag_dx;
 static int g_drag_dy;
+static int g_drag_moved;        /* any finger movement since the press */
+static unsigned int g_press_ms; /* timestamp of the press that started it */
 
 /* Double-tap detector: two presses within 350 ms and 24 px of each other. */
 static int g_have_last_press;
@@ -430,6 +404,7 @@ static void host_mouse_move(void *self, uint8_t finger, int16_t x, int16_t y,
         if (nx != g_widget_x || ny != g_widget_y) {
             g_widget_x = nx;
             g_widget_y = ny;
+            g_drag_moved = 1;
             host_place_widget(nx, ny);
         }
         return; /* the drag owns this finger */
@@ -461,12 +436,15 @@ static void host_mouse_press(void *self, uint8_t finger, uint8_t btn,
         g_touch_y >= g_widget_y && g_touch_y < g_widget_y + HOST_H) {
         if (is_double) {
             g_have_last_press = 0; /* require a fresh pair for the next cycle */
-            g_view = (g_view + 1) % HOST_VIEW_COUNT;
-            hlog("HOST a7c2: double tap -> view %d", g_view + 1);
+            a7c2_scope_cycle_view();
+            hlog("HOST a7c2: double tap -> view %d (%s)",
+                 a7c2_scope_view() + 1, a7c2_scope_view_title());
             return;
         }
         if (g_widget_set_local_pos != NULL) {
             g_drag_active = 1;
+            g_drag_moved = 0;
+            g_press_ms = now;
             g_drag_dx = g_touch_x - g_widget_x;
             g_drag_dy = g_touch_y - g_widget_y;
             hlog("HOST a7c2: drag start %d,%d (widget %d,%d)",
@@ -482,7 +460,19 @@ static void host_mouse_release(void *self, uint8_t finger, uint8_t btn,
                                const void *msec)
 {
     if (g_drag_active) {
+        unsigned int now = msec != NULL ? *(const unsigned int *)msec : 0u;
+        unsigned int held = now - g_press_ms;
+
         g_drag_active = 0;
+        /* A press that neither moved nor was released inside 800 ms is a long
+           press: it toggles the transfer curve, the same knob the A6700 build
+           exposes through its Pilot menu. */
+        if (!g_drag_moved && held >= 800u) {
+            a7c2_scope_cycle_gamma();
+            hlog("HOST a7c2: long press -> gamma %d",
+                 a7c2_scope_gamma() == SCOPE_GAMMA_SLOG3 ? 1 : 0);
+            return;
+        }
         hlog("HOST a7c2: drag end %d,%d (widget %d,%d)",
              g_touch_x, g_touch_y, g_widget_x, g_widget_y);
         return;

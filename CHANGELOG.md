@@ -1,6 +1,22 @@
 # 更新记录
 
-## 未发布（A7C II 2.01 适配 + 机型隔离）
+## 未发布
+### A7 C II 画布：示波器五视图完整移植
+
+`modules/pilot_canvas/a7c2_scope.c` 把 `canvas_scope_widget.c` 的渲染部分
+（渐变填充曲线、刻度栅格、IRE 标尺、伪色阶梯、五视图配色）搬到 A7 C II，
+只去掉 `PilotPanel` 依赖 —— A7 C II 没有那种每次打开屏幕重建的控件树，
+宿主 `a7c2_host.c` 直接把自己的 canvas 交给 `a7c2_scope_render()`。
+
+- 视图：RGB Parade / LUMA 波形 / RGB 叠加 / RGB 直方图 / 伪色，同 A6700 配色
+- 交互：双击切视图、长按 >800 ms 切 Rec.709 ↔ S-Log3、拖动移动画布
+- 数据：`canvas_cp_read_opd()` 每三帧读一次 CP 测光网格，gamma 与 WB 校准跟随当前状态
+- 主界面守卫不变（screen `0x343` 才显示）
+
+技术验证：`PILOT_MODEL=a7c2 bash modules/pilot_canvas/build.sh` 产出
+`build/CANVAS.so` 75,560 B（sha256 `ea0e7b50…`），仅依赖 `GLIBC_2.17`；
+A6700 变体重编仍为 78,088 B（sha256 `3160055c…`），与移植前逐字节一致。
+OPD 实数据（`0x01651738`）尚未在实机验证，取不到时画布显示 `NO OPD` 占位而不是空白。（A7C II 2.01 适配 + 机型隔离）
 
 - **新增进度快照 `docs/A7C2_PROGRESS.md`**：把 A7 C II 适配的当前状态分门别类整理成一份文档 —— 能力矩阵（画布后端实测通过／菜单项显示与点击已证伪／CP 读未实机验证／CP 写三项前提未确证）、已确证的技术事实（含 appFw 段布局、30 个 GOT 槽、菜单组表与 gid 编码、屏幕 id 体系、自建渲染层链路、CP 的两镜像对照与 OPD 地址推导）、未完成项按「已确证只差实现／有线索待验证／纯猜测需实验」三类分列、已证伪的六条路线、风险表与下一步建议。文档同时标注了哪些结论有实测日志支撑、哪些只是推断，以及需要外部输入的三件事。
 
