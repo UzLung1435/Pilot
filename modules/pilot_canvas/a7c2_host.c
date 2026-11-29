@@ -106,9 +106,42 @@ typedef void *(*fn_widget_set_layer_id)(void *self, const uint32_t *id);
 static uintptr_t g_host_base;
 static void *g_host_layer;
 static uint32_t g_host_layer_id;
-static unsigned char g_host_widget[16384] __attribute__((aligned(16)));
+static int g_host_layer_gen;
+/* The layer owns the widget it was created with, so a rebuild must not reuse the
+   buffer the previous (now hidden) layer still points at: alternate two slots. */
+#define HOST_WIDGET_SLOTS 2
+static unsigned char g_host_widget[HOST_WIDGET_SLOTS][16384]
+    __attribute__((aligned(16)));
+static int g_host_widget_slot;
 static fn_widget_set_size g_set_size; /* resolved once, reused by the resizer */
 static void host_apply_scale(void);
+
+static void *host_widget(void)
+{
+    return g_host_widget[g_host_widget_slot];
+}
+
+/* Layer::setActive / setClear are vtable[1] / vtable[3] (they forward to the
+   node's visible flag and clear flag).  Same two calls the stock view makes
+   right after createLayer. */
+static void host_layer_configure(void *layer, int active)
+{
+    void **vt;
+    fn_layer_cfg set_active;
+    fn_layer_cfg set_clear;
+
+    if (layer == NULL)
+        return;
+    vt = *(void ***)layer;
+    if (vt == NULL)
+        return;
+    set_active = (fn_layer_cfg)vt[1];
+    set_clear = (fn_layer_cfg)vt[3];
+    if (set_active != NULL)
+        set_active(layer, active);
+    if (set_clear != NULL)
+        set_clear(layer, active ? 0 : 1);
+}
 
 static int host_find_appfw(struct dl_phdr_info *info, size_t size, void *data)
 {
@@ -172,21 +205,22 @@ static int host_create_layer(void)
         return 0;
     }
 
-    g_host_layer_id = gen_id("PILOT_CV");
+    {
+        char name[24];
+        int n = snprintf(name, sizeof(name), "PILOT_CV%d", g_host_layer_gen++);
+
+        if (n <= 0 || (size_t)n >= sizeof(name)) {
+            hlog("HOST a7c2: layer name overflow");
+            return 0;
+        }
+        g_host_layer_id = gen_id(name);
+    }
     g_host_layer = create_layer(wgtsys, &g_host_layer_id);
     if (g_host_layer == NULL) {
         hlog("HOST a7c2: createLayer returned null");
         return 0;
     }
-
-    {
-        void **vt = *(void ***)g_host_layer;
-
-        if (vt != NULL && vt[1] != NULL)
-            ((fn_layer_cfg)vt[1])(g_host_layer, 1);
-        if (vt != NULL && vt[3] != NULL)
-            ((fn_layer_cfg)vt[3])(g_host_layer, 0);
-    }
+    host_layer_configure(g_host_layer, 1);
 
     hlog("HOST a7c2: layer=%p id=0x%08x", g_host_layer,
           (unsigned)g_host_layer_id);
@@ -208,21 +242,31 @@ static int host_create_widget(void)
     }
 
     g_set_size = set_size;
-    memset(g_host_widget, 0, sizeof(g_host_widget));
-    ctor(g_host_widget);
-    set_size(g_host_widget, (float)HOST_W, (float)HOST_H);
-    set_layer(g_host_widget, &g_host_layer_id);
+    memset(host_widget(), 0, sizeof(g_host_widget[0]));
+    ctor(host_widget());
+    set_size(host_widget(), (float)HOST_W, (float)HOST_H);
+    set_layer(host_widget(), &g_host_layer_id);
 
     host_apply_scale();
-    hlog("HOST a7c2: widget=%p vptr=%p size=%dx%d", (void *)g_host_widget,
-          *(void **)g_host_widget, HOST_W, HOST_H);
+    hlog("HOST a7c2: widget=%p vptr=%p size=%dx%d slot=%d", host_widget(),
+          *(void **)host_widget(), HOST_W, HOST_H, g_host_widget_slot);
     return 1;
 }
 
+/* Default placement: the size/position the canvas was last left at on the
+   A7 C II (50% of 600x300, lower right).  layout.cfg overrides it, and a drag
+   or resize writes it back. */
+#define HOST_DEFAULT_X 312
+#define HOST_DEFAULT_Y 281
+#define HOST_DEFAULT_SCALE 128
+#define HOST_CFG_FILENAME "layout.cfg"
+
 /* Current widget origin on the layer, shared by the renderer and the drag
    handler. */
-static int g_widget_x;
-static int g_widget_y;
+static int g_widget_x = HOST_DEFAULT_X;
+static int g_widget_y = HOST_DEFAULT_Y;
+static void host_config_load(void);
+static void host_config_save(void);
 
 /* Double tap cycles the scope view, long press toggles the gamma curve: there
    is no DISP key wire-up on A7 C II, and a tap target is easier to hit. */
@@ -365,7 +409,7 @@ static unsigned int g_press_ms; /* timestamp of the press that started it */
 #define HOST_SCALE_MIN 128
 #define HOST_SCALE_MAX 256
 #define HOST_LONGPRESS_MS 500u
-static int g_scale_q8 = HOST_SCALE_MAX;
+static int g_scale_q8 = HOST_DEFAULT_SCALE;
 static int g_scale_mode;
 static int g_scale_last_y;
 
@@ -400,7 +444,7 @@ static void host_apply_scale(void)
     int vh = HOST_H * g_scale_q8 / HOST_SCALE_MAX;
 
     if (g_set_size != NULL)
-        g_set_size(g_host_widget, (float)vw, (float)vh);
+        g_set_size(host_widget(), (float)vw, (float)vh);
     a7c2_scope_set_scale(g_scale_q8);
 }
 
@@ -415,7 +459,86 @@ static void host_place_widget(int x, int y)
         return;
     v.x = (float)x;
     v.y = (float)y;
-    g_widget_set_local_pos((void *)g_host_widget, &v);
+    g_widget_set_local_pos(host_widget(), &v);
+}
+
+/* ---- layout persistence ------------------------------------------------ */
+
+/* Same file and key=value format the A6700 backend uses (Pilot's file API);
+   "scale" is the A7 C II addition, a Q8 factor over the 600x300 canvas. */
+static void host_config_load(void)
+{
+    char buf[192];
+    char *p;
+    PilotStatus rc;
+
+    if (g_api == NULL || g_api->file == NULL || g_api->file->read == NULL)
+        return;
+    memset(buf, 0, sizeof(buf));
+    rc = g_api->file->read(g_api->file, HOST_CFG_FILENAME, buf, sizeof(buf));
+    if (rc != PILOT_STATUS_OK || !buf[0]) {
+        hlog("HOST a7c2: layout default x=%d y=%d scale=%d", g_widget_x,
+             g_widget_y, g_scale_q8);
+        return;
+    }
+    p = buf;
+    while (*p) {
+        char *line = p;
+        char *eq;
+
+        while (*p && *p != '\n' && *p != '\r')
+            ++p;
+        if (*p) {
+            *p = '\0';
+            ++p;
+        }
+        eq = strchr(line, '=');
+        if (eq == NULL)
+            continue;
+        *eq = '\0';
+        if (strcmp(line, "x") == 0) {
+            g_widget_x = (int)strtol(eq + 1, NULL, 10);
+        } else if (strcmp(line, "y") == 0) {
+            g_widget_y = (int)strtol(eq + 1, NULL, 10);
+        } else if (strcmp(line, "scale") == 0) {
+            int v = (int)strtol(eq + 1, NULL, 10);
+
+            if (v < HOST_SCALE_MIN) v = HOST_SCALE_MIN;
+            if (v > HOST_SCALE_MAX) v = HOST_SCALE_MAX;
+            g_scale_q8 = v;
+        }
+    }
+    hlog("HOST a7c2: layout loaded x=%d y=%d scale=%d", g_widget_x,
+         g_widget_y, g_scale_q8);
+}
+
+static void host_config_save(void)
+{
+    static int last_x;
+    static int last_y;
+    static int last_scale;
+    static int have_last;
+    char buf[96];
+    int n;
+
+    if (g_api == NULL || g_api->file == NULL || g_api->file->write == NULL)
+        return;
+    /* A drag emits several press/release pairs; only touch the card when the
+       layout actually changed. */
+    if (have_last && last_x == g_widget_x && last_y == g_widget_y &&
+        last_scale == g_scale_q8)
+        return;
+    n = snprintf(buf, sizeof(buf), "x=%d\ny=%d\nscale=%d\n", g_widget_x,
+                 g_widget_y, g_scale_q8);
+    if (n <= 0 || (size_t)n >= sizeof(buf))
+        return;
+    (void)g_api->file->write(g_api->file, HOST_CFG_FILENAME, buf);
+    last_x = g_widget_x;
+    last_y = g_widget_y;
+    last_scale = g_scale_q8;
+    have_last = 1;
+    hlog("HOST a7c2: layout saved x=%d y=%d scale=%d", g_widget_x, g_widget_y,
+         g_scale_q8);
 }
 
 static void host_mouse_move(void *self, uint8_t finger, int16_t x, int16_t y,
@@ -515,6 +638,7 @@ static void host_mouse_release(void *self, uint8_t finger, uint8_t btn,
         hlog("HOST a7c2: resize end %dx%d (scale %d)",
              HOST_W * g_scale_q8 / HOST_SCALE_MAX,
              HOST_H * g_scale_q8 / HOST_SCALE_MAX, g_scale_q8);
+        host_config_save();
         return;
     }
     if (g_drag_active) {
@@ -533,6 +657,7 @@ static void host_mouse_release(void *self, uint8_t finger, uint8_t btn,
         }
         hlog("HOST a7c2: drag end %d,%d (widget %d,%d)",
              g_touch_x, g_touch_y, g_widget_x, g_widget_y);
+        host_config_save();
         return;
     }
     if (g_orig_mouse_release)
@@ -599,43 +724,81 @@ static void host_install_touch_hook(void)
    reported a menu opening. */
 #define APPFW_VT_OPEN_SCREEN_OFF 0x05B0C498ull
 
-typedef void (*fn_open_screen)(void *self, const int *target, const int *from,
-                               const int *restore, int a5, int a6);
+/* IDA shows the real function as `__int64 sub_1E77DD8(...)`; the caller may
+   branch on the result, so the hook must forward it instead of discarding x0. */
+typedef int64_t (*fn_open_screen)(void *self, const int *target, const int *from,
+                                  const int *restore, char a5, char a6);
 
 static fn_open_screen g_orig_open_screen;
+
+/* Protection bits of the mapping that holds addr, straight out of
+   /proc/self/maps, so a patch can restore exactly what was there. */
+static int host_page_prot(uintptr_t addr)
+{
+    char line[256];
+    FILE *fp = fopen("/proc/self/maps", "r");
+    int prot = -1;
+
+    if (fp == NULL)
+        return -1;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        unsigned long lo = 0ul;
+        unsigned long hi = 0ul;
+        char perms[8] = { 0 };
+
+        if (sscanf(line, "%lx-%lx %7s", &lo, &hi, perms) != 3)
+            continue;
+        if (addr < (uintptr_t)lo || addr >= (uintptr_t)hi)
+            continue;
+        prot = 0;
+        if (perms[0] == 'r') prot |= PROT_READ;
+        if (perms[1] == 'w') prot |= PROT_WRITE;
+        if (perms[2] == 'x') prot |= PROT_EXEC;
+        break;
+    }
+    fclose(fp);
+    return prot;
+}
 
 static int host_write_mem(uintptr_t addr, const void *src, size_t len)
 {
     long page = sysconf(_SC_PAGESIZE);
     uintptr_t start;
     uintptr_t end;
+    int prot;
     int st;
 
     if (page <= 0)
         return -1;
     start = addr & ~(uintptr_t)(page - 1);
     end = (addr + len + (uintptr_t)page - 1u) & ~(uintptr_t)(page - 1);
+    prot = host_page_prot(addr);
+    if (prot < 0)
+        prot = PROT_READ | PROT_WRITE;
     if (mprotect((void *)start, (size_t)(end - start),
-                 PROT_READ | PROT_WRITE | PROT_EXEC) != 0)
+                 prot | PROT_WRITE) != 0)
         return -1;
     memcpy((void *)addr, src, len);
     __builtin___clear_cache((char *)addr, (char *)addr + len);
-    st = mprotect((void *)start, (size_t)(end - start), PROT_READ);
+    /* Put the page back exactly as it was: forcing PROT_READ here used to strip
+       write (or exec) permission from a page the firmware still wanted. */
+    st = mprotect((void *)start, (size_t)(end - start), prot);
     return st == 0 ? 0 : -1;
 }
 
-static void host_open_screen(void *self, const int *target, const int *from,
-                             const int *restore, int a5, int a6)
+static int64_t host_open_screen(void *self, const int *target, const int *from,
+                                const int *restore, char a5, char a6)
 {
+
     if (target != NULL && (unsigned int)*target != g_last_screen) {
         g_last_screen = (unsigned int)*target;
         hlog("HOST a7c2: screen %#x active (from %#x)", (unsigned)*target,
              from != NULL ? (unsigned)*from : 0u);
     }
-    g_orig_open_screen(self, target, from, restore, a5, a6);
+    return g_orig_open_screen(self, target, from, restore, a5, a6);
 }
 
-static void host_install_screen_hooks(void)
+static void __attribute__((unused)) host_install_screen_hooks(void)
 {
     uintptr_t slot = g_host_base + APPFW_VT_OPEN_SCREEN_OFF;
     void *cur = NULL;
@@ -653,12 +816,169 @@ static void host_install_screen_hooks(void)
     hlog("HOST a7c2: open_screen hooked, original=%p", cur);
 }
 
+/* ---- display output tracking ------------------------------------------ */
+
+/* The layer Node captures the active display id when createLayer() runs
+   (libObj Node ctor 0x16CD1C stores it at node+0xD0), but on the A7 C II that
+   word stayed 0 through every LCD/EVF switch, so it is not the trigger.
+
+   The model keeps the answer in plain BSS words: get_active_display()
+   (sub_25FB690) reaches them through one-instruction accessors that only
+   return &dword_..., and it prints a trace line plus walks the model on every
+   call.  Calling it at 2 Hz stalled the body's own switch.  So read the words
+   directly -- volatile loads, no calls, no locks -- and rebuild + request a
+   redraw when display_output flips. */
+
+#define APPFW_BSS_DISPLAY_OUTPUT 0x7E68A88ull
+#define APPFW_BSS_FINDER_MONITOR 0x7E73158ull
+#define APPFW_BSS_MONITOR_DISP   0x7E68A20ull
+
+typedef int (*fn_fb_dim)(void *self);
+typedef void *(*fn_ge_get)(void);
+
+static fn_fb_dim g_fb_w_fn;
+static fn_fb_dim g_fb_h_fn;
+static void *g_ge;
+static int g_fb_w_seen;
+static int g_fb_h_seen;
+static int g_out_seen = -1;
+static int g_fm_seen = -1;
+static int g_mon_seen = -1;
+static int g_node_seen = -1;
+static unsigned int g_reattach_ms;
+static PilotCanvas *g_canvas;
+
+static int host_model_word(uintptr_t off)
+{
+    if (g_host_base == 0u)
+        return -1;
+    return *(volatile int *)(uintptr_t)(g_host_base + off);
+}
+
+/* Stock layer0 -> its node -> whatever the body put at +0xD0 (logged only). */
+static int host_node_display_id(void)
+{
+    uintptr_t layer0;
+    unsigned char *layer;
+    unsigned char *node;
+
+    if (g_host_base == 0u)
+        return -1;
+    layer0 = *(volatile uint64_t *)(uintptr_t)(
+        g_host_base + (uintptr_t)APPFW_BSS_FIRST_LAYER);
+    if (layer0 == 0u)
+        return -1;
+    layer = (unsigned char *)(uintptr_t)layer0;
+    node = *(unsigned char **)(layer + 104);
+    if (node == NULL)
+        return -1;
+    return *(volatile int *)(node + 208);
+}
+
+static void host_resolve_display(void)
+{
+    fn_ge_get get_ge = (fn_ge_get)dlsym(
+        RTLD_DEFAULT, "_ZN2ux6gfxeng14GraphicsEngine15sys_getInstanceEv");
+
+    g_fb_w_fn = (fn_fb_dim)dlsym(
+        RTLD_DEFAULT,
+        "_ZNK2ux6gfxeng14GraphicsEngine19getFramebufferWidthEv");
+    g_fb_h_fn = (fn_fb_dim)dlsym(
+        RTLD_DEFAULT,
+        "_ZNK2ux6gfxeng14GraphicsEngine20getFramebufferHeightEv");
+
+    g_ge = get_ge != NULL ? get_ge() : NULL;
+
+    if (g_fb_w_fn != NULL && g_fb_h_fn != NULL && g_ge != NULL) {
+        g_fb_w_seen = g_fb_w_fn(g_ge);
+        g_fb_h_seen = g_fb_h_fn(g_ge);
+    } else {
+        hlog("HOST a7c2: framebuffer probe unavailable");
+    }
+    g_out_seen = host_model_word(APPFW_BSS_DISPLAY_OUTPUT);
+    g_fm_seen = host_model_word(APPFW_BSS_FINDER_MONITOR);
+    g_mon_seen = host_model_word(APPFW_BSS_MONITOR_DISP);
+    g_node_seen = host_node_display_id();
+    hlog("HOST a7c2: display %dx%d model out=%d fm=%d mon=%d node=%d",
+         g_fb_w_seen, g_fb_h_seen, g_out_seen, g_fm_seen, g_mon_seen,
+         g_node_seen);
+}
+
+
+static void __attribute__((unused)) host_reattach(void)
+{
+    void *old = g_host_layer;
+
+    /* Hide the old layer instead of destroying it: Layer has no public
+       destructor, and a hidden node cannot bleed onto the output it belonged
+       to.  A display switch only causes a handful of these. */
+    if (old != NULL) {
+        host_layer_configure(old, 0);
+        g_host_layer = NULL;
+    }
+    g_host_widget_slot ^= 1;
+    if (!host_create_layer() || !host_create_widget())
+        return;
+    if (g_canvas != NULL) {
+        (void)pilot_canvas_bind_widget_v1(g_canvas, host_widget());
+        host_apply_scale();
+        host_place_widget(g_widget_x, g_widget_y);
+    }
+    hlog("HOST a7c2: reattached out=%d layer=%p widget=%p", g_out_seen,
+         g_host_layer, host_widget());
+}
+
+static void __attribute__((unused)) host_track_display(void)
+{
+    static unsigned int tick;
+    unsigned int now;
+    int out;
+    int fm;
+    int mon;
+    int node;
+
+    /* ~100 ms: three volatile loads, cheap enough to poll often. */
+    if ((tick++ % 3u) != 0u)
+        return;
+
+    out = host_model_word(APPFW_BSS_DISPLAY_OUTPUT);
+    fm = host_model_word(APPFW_BSS_FINDER_MONITOR);
+    mon = host_model_word(APPFW_BSS_MONITOR_DISP);
+    node = host_node_display_id();
+    if (out < 0 || fm < 0 || mon < 0)
+        return;
+
+    if (g_out_seen == -1) {
+        g_out_seen = out;
+        g_fm_seen = fm;
+        g_mon_seen = mon;
+        g_node_seen = node;
+        hlog("HOST a7c2: model out=%d fm=%d mon=%d node=%d", out, fm, mon, node);
+        return;
+    }
+    if (out == g_out_seen && fm == g_fm_seen && mon == g_mon_seen &&
+        node == g_node_seen)
+        return;
+
+    now = (unsigned int)canvas_now_ms();
+    if (now - g_reattach_ms < 400u)
+        return; /* let the output settle before rebuilding */
+    g_reattach_ms = now;
+    hlog("HOST a7c2: model out=%d->%d fm=%d->%d mon=%d->%d node=%d->%d",
+         g_out_seen, out, g_fm_seen, fm, g_mon_seen, mon, g_node_seen, node);
+    g_out_seen = out;
+    g_fm_seen = fm;
+    g_mon_seen = mon;
+    g_node_seen = node;
+    host_reattach();
+}
 void pilot_canvas_a7c2_host_run(void)
 {
     PilotCanvas *c;
     int tick = 0;
 
     hlog("HOST a7c2: start");
+    host_config_load();
     host_probe_cp();
 
     if (!host_wait_ui())
@@ -668,14 +988,24 @@ void pilot_canvas_a7c2_host_run(void)
     if (!host_create_widget())
         return;
     host_install_touch_hook();
+    host_place_widget(g_widget_x, g_widget_y);
+#ifdef PILOT_A7C2_NO_SCREEN_HOOK
+    /* Diagnostic build: leave presenter_controller_manager::open_screen alone so
+       the canvas never hides, which isolates the vtable patch from any other
+       effect on display switching. */
+    hlog("HOST a7c2: screen hook disabled at build time");
+#else
     host_install_screen_hooks();
+#endif
 
     c = pilot_canvas_create_v1(HOST_W, HOST_H, PILOT_CANVAS_BACKEND_RECT);
     if (c == NULL) {
         hlog("HOST a7c2: canvas create failed");
         return;
     }
-    if (pilot_canvas_bind_widget_v1(c, g_host_widget) != PILOT_STATUS_OK) {
+    g_canvas = c;
+    host_resolve_display();
+    if (pilot_canvas_bind_widget_v1(c, host_widget()) != PILOT_STATUS_OK) {
         hlog("HOST a7c2: bind widget failed");
         return;
     }
@@ -684,6 +1014,9 @@ void pilot_canvas_a7c2_host_run(void)
     for (;;) {
         struct timespec ts = { 0, 33000000l };
 
+#ifndef PILOT_A7C2_NO_DISPLAY_REBUILD
+        host_track_display();
+#endif
         host_draw(c, tick++);
         nanosleep(&ts, NULL);
     }

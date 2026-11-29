@@ -104,6 +104,7 @@ for src in "${SRC_FILES[@]}"; do
     "$CC" -std=c11 -O2 -march=armv8-a -mno-outline-atomics \
         -fno-stack-protector -fPIC -fvisibility=hidden -Wall -Wextra -Werror \
         "${MODEL_FLAGS[@]}" \
+        ${PILOT_EXTRA_CFLAGS:-} \
         "${INC_FLAGS[@]}" \
         -I "$ROOT/patch" -I "$ROOT/modules/menu_ui" -I "$MODULE_DIR" \
         -c "$MODULE_DIR/$src" -o "$obj"
