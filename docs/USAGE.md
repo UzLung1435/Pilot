@@ -84,7 +84,7 @@ python tools/pilot.py flash install @pilotArgs --yes
 
 将模块文件放入 SD 卡 `/pilot/`，并将文件名加入现有 `/pilot/modules.txt` 的 `modules` 数组，保留其他条目及加载顺序。
 相机 Fsys 会拒绝打开 `.json`（`0x80000041`），所以清单文件名是 `modules.txt`、内容仍是 JSON。
-模块的兼容性、下载和具体使用方式以各自的发布说明为准。
+模块的兼容性、下载和具体使用方式以各自的发布说明为准；当前模块清单、移植状态（含 MenuUI 尚未完成 A7 C II 移植）见[首页的“模块与工具”](../README.md#模块与工具)。
 
 ## 4. 日志与停用
 

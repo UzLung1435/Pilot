@@ -33,7 +33,8 @@ PILOT_SYSROOT=/path/to/target/sysroot bash patch/tests/run_pilot_runtime_smoke.s
 | 路径 | 内容 |
 |---|---|
 | `patch/` | 框架核心、API 和 AP 相机刷写入口 |
-| `patch/cp/uipc_v4/` | CP UIPC v4 处理器源码 |
+| `patch/cp/uipc_v4/` | A6700 的 CP UIPC v4 处理器源码 |
+| `patch/cp/a7c2_uipc_v4/` | A7 C II 的 CP 形态 0 补丁（状态页 `0xC64220`） |
 | `sdk/` | 模块开发辅助函数 |
 | `modules/` | 扩展模块源码及构建脚本 |
 | `tools/` | 补丁、模块部署和日志工具 |
@@ -45,7 +46,15 @@ PILOT_SYSROOT=/path/to/target/sysroot bash patch/tests/run_pilot_runtime_smoke.s
 
 ## CP 补丁
 
-根目录 `patch.a6700.json` 中的 `cp.patch` 保存 CP 补丁描述。相机刷写统一使用 `patch/on_camera.py`：
+根目录 `patch.a6700.json` 与 A7 C II 的 `patch.a7c2{,-b24,-b14}.json` 中的
+`cp.patch` 保存 CP 补丁描述。CP 侧源码：A6700 在 `patch/cp/uipc_v4/`，
+A7 C II 在 `patch/cp/a7c2_uipc_v4/`（形态 0：`0x4EC` 的 `0xD→0xF` 让
+readonly_data 可执行；状态页 `STATUS_VA 0xC64220`、`SELF_END 0xC64240`；
+窗口按 A7 C II 段表校正为 `EXEC 0x128000..0x10C6B84` / `DATA 0x10C7000..0x1B85F5C`；
+2026-11-30 已在真机验证 patch → 读回 → `PTCH` ACK → 恢复，4–2048 B 全部通过）。
+细节与刷写流程见 [CP 补丁状态](A7C2-CP-PATCH-STATUS.md)。
+
+相机刷写统一使用 `patch/on_camera.py`：
 
 ```sh
 python -m pip install -r requirements-camera.txt
@@ -54,6 +63,8 @@ python tools/pilot.py flash cp-install --map patch.a6700.json --yes
 python tools/pilot.py flash cp-restore --map patch.a6700.json --yes
 ```
 
-写入前会备份 CP 文件，完成后检查完整文件并提示重启。当前支持补丁位置为原始状态时安装，以及匹配 v4 时还原；其他状态会显示为 `unknown`。
+A7 C II 把 `--map` 换成 `patch.a7c2.json`（或 `patch.a7c2-b14.json`）。
+写入前会备份 CP 文件，完成后检查完整文件并提示重启。当前支持补丁位置为原始
+状态时安装，以及匹配 v4 时还原；其他状态会显示为 `unknown`。
 
 [返回首页](../README.md)

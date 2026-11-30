@@ -14,7 +14,7 @@
 |---|---|
 | 冷启动后应用 | ✅ 五步全部写入并回读通过，后屏 3:2、OG 录像正常（首次冷启动实测） |
 | CP 写入通道 | ✅ 改用 `libsencore` 的 `dmm_alloc` / `/dev/mem` / `sen_dma_transfer`（PC 工具同款），实测可写 CP 代码窗口 |
-| Pilot UIPC 写 CP | ❌ 此机不可用：4 个 CP 窗口字节都在，但 `boot-remap` 运行时未生效，第一条 UIPC 消息就让 CP 重启 → 不再使用 |
+| Pilot UIPC 写 CP | ⚠️ 曾判定不可用：4 个 CP 窗口字节都在，但第一条 UIPC 消息就让 CP 重启。**2026-11-30 复核发现真因是状态页覆盖 handler（已修，状态页移到 `0xC64220`）**，UIPC 写通道随后由 `cp_write_test` 实测通过；本模块仍走 `dmm_alloc` 路径，不依赖 UIPC |
 | 热启动（关机再开、不拔电池） | ❌ 无效：CP 内存保留上次的 26/105 个 sensor 块，相机按混合状态完成初始化；`reset_first` 逆写成 stock 后，相机在几毫秒内又恢复成 patch，应用读回仍是 patch |
 | `reset_first` | 已实现但实测对热启动无效（保留作诊断/未来用） |
 | `watch` 持续修复 | ❌ 已证伪并移除：相机热启动时每隔约 2 秒把 26 个 sensor 块重建为 stock，模块与它抢写，切 movie 时会灰屏死机 |
@@ -57,7 +57,7 @@ PC 工具（`open_gate_apply_c2.py`）一步一个 level；本模块在开机时
 |---|---|---|
 | `libmpr.so` | `/proc/self/maps` 找映射基址，`mprotect` 后写，代码页清指令缓存 | AP 侧，与 A6700 的同类模块一致 |
 | `av-cam.bin` | `/dev/mem` 打开物理 `0x401000000`，mmap 写 + dcache clean + `pread` 回读 | `build_c2_write.sh` 注释：`memrsv=0x01000000@0x401000000:ex` |
-| CP 代码/只读窗口 `0x00128000..0x011D8000` | `PilotApi.cp_mem->patch`（UIPC v4 逐字/批量） | `patch/pilot_cp_mem.c`；A7C II 的 CP 补丁尚未实机验证 |
+| CP 代码/只读窗口 `0x00128000..0x010C6B84` | `PilotApi.cp_mem->patch`（UIPC v4 逐字/批量） | `patch/pilot_cp_mem.c`；A7C II 的 CP 补丁已于 2026-11-30 实机验证（状态页 `0xC64220`、窗口按段表校正） |
 | CP 数据（`>= 0x01000000`） | `PilotApi.cp_mem->patch`（`/dev/pcidma`） | 同一文件；`0x1a531c8` 的读写已在 A7C II 实机被单独验证过 |
 | 存储记录 | CP 指针链：`0x018aeb8c` → 控制对象 `+0x684` → 表对象 `+4/+8/+0x10` → 模式 id 表 → `base + index*0x170` | `build_c2_write.sh` 的 `IMAGER=0x18aeb8c`、`CTRL_DRVPARAM=0x684`、`REC=0x170` |
 
@@ -142,7 +142,7 @@ A7C2_OPEN_GATE ALL STEPS IN PLACE (3840x2560, NTSC): record 4K 24p/25p, full fra
 
 ## 未验证项（实话）
 
-1. **UIPC v4 写 A7 C II 的 CP 代码窗口没有实机验证**（Pilot 的 A7C II CP 补丁「三项前提未确证」）。
+1. ~~UIPC v4 写 A7 C II 的 CP 代码窗口没有实机验证~~ —— 2026-11-30 已由 `cp_write_test` 实机验证（4/64/256/1024/2048 B 全部通过，状态页 `0xC64220`）；本模块仍走 `dmm_alloc` 路径，不依赖 UIPC。
    open gate 的 sensor/后屏/部分输出站点都落在这个窗口里，所以这是本模块最大的未知数。
 2. **`/dev/pcidma` 读写**：A7C II 上已有 `0x1a531c8` 单点读写的实机记录，但 DMM（`0x2582xxx`）等其余数据地址没有。
 3. **`libmpr.so` 是否映射在 appFw 进程里**：PC 工具在服务进程的 `/proc/self/maps` 里找到它；
