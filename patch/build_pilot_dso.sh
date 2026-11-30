@@ -28,7 +28,11 @@ for pilot_input in \
     "$pilot_root/patch/pilot_module_files.c" \
     "$pilot_root/patch/pilot_modules.c"; do
     pilot_object="$pilot_build/$(basename "${pilot_input%.c}").o"
-    "$pilot_cc" --sysroot="$pilot_sysroot" \
+    # A modern cross gcc ships its own glibc headers (2.38+, __isoc23_*
+    # redirections); those must not win over the camera sysroot (glibc 2.25).
+    # Putting the sysroot on -I first is what modules/pilot_canvas/build.sh
+    # already does, and it keeps --sysroot intact for the link step.
+    "$pilot_cc" --sysroot="$pilot_sysroot" -I"$pilot_sysroot/usr/include" \
         -std=c11 -O2 -march=armv8-a -mno-outline-atomics \
         -fno-stack-protector -fPIC -fvisibility=hidden \
         -ffunction-sections -fdata-sections \

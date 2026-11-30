@@ -6,6 +6,10 @@
 .thumb
 .section .hb,"ax",%progbits
 .align 1
+/* -Wl,-e,branch_site needs this symbol in the ELF symbol table; without
+ * .global ld warns "cannot find entry symbol" (harmless for objcopy, but
+ * noisy). */
+.global branch_site
 .thumb_func
 branch_site:
     b.w     0x00C63EA5      /* .patch cave + 1 (Thumb entry) */

@@ -1,0 +1,4 @@
+{
+  "scan_zero_pages": 0,
+  "samples": 1
+}

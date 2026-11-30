@@ -94,10 +94,15 @@ python patch/on_camera.py --cp-restore  # 还原
   18,090,880 B（VA 上界 `0x1248B80`），这两条边界是照 A6700 搬的，没有实测
   过 A7 C II 自己映射到了哪里 —— 如果以后要写这个范围之外的目标，先量出来
   再放宽。
-- 补丁代码只做了静态验证（`arm-linux-gnueabi-objdump` 反汇编目标地址、符号表、
-  cave 全零、`branch.bin` 编码），**没有在相机上跑过**。
-- `STATUS_VA 0x00C64180` 是补丁自己写的状态页（`'PTCH'` 魔数），
+- 补丁代码**已在真机跑通**（2026-11-30）：形态 0 刷入后 cave 页
+  `0x00C6363E`（XN=0）、写通道 patch → 读回 → `PTCH` ACK → 恢复全部成功，
+  旧槽 `0xC64180` 的 handler 代码未被覆盖。细节见
+  `docs/A7C2-CP-PATCH-STATUS.md` §7。
+- `STATUS_VA 0x00C64220` 是补丁自己写的状态页（`'PTCH'` 魔数），
   `cp_uipc_probe_v4_locked()` 用 `SELF_END` 发 size=0 探测帧来区分 v4 固件。
+  它必须位于 884 B handler blob 之后（`SELF_START + 884 = 0x00C64218`）；
+  原来的 `0x00C64180` 落在 `cp_patch_apply` 的 v4 分支入口上，会被状态写入
+  覆盖，已废弃。
 
 ## 让 cave 可执行：改标志位（形态 0，当前 spec）
 
@@ -117,6 +122,21 @@ L2 表池分配和 PA-base 选择值，任一环节失真都不生效；形态 0
 标志位，无额外调用、无运行时状态，`0xD→0xF` 只翻转 XN、AP/缓存位不变。
 
 代价：`readonly_data` 整段（约 4.5 MB）变为可执行。相机上没有需要防守的安全边界，可接受。
+
+### 窗口表（按 A7 C II 段表校正）
+
+`patch_handler.c` 的 `classify_range` 原来的 `CODE/DATA` 边界是从 A6700 搬的；
+现按 `0x20000` 处的活段头改成：
+
+| 窗口 | 范围 | 对应段 |
+|---|---|---|
+| `EXEC` | `0x00128000..0x010C6B84` | code/header + readonly-data |
+| `DATA` | `0x010C7000..0x01B85F5C` | initialized-data + runtime-memory |
+
+host 侧 `pilot_cp_mem.c` 的 `CODE_END` 同步为 `0x10C6B84`。`EXEC` 不再把
+initialized-data 的前 1.1 MB 当代码放行；`DATA` 补上了原来短掉的 runtime 尾
+约 730 KB。`classify_range` 里去掉了 `ex_end + 0x2000` 的推导，直接用
+`DATA_START`。
 
 完整 spec：三份变体对应的 SHA-256 补丁后值：
 

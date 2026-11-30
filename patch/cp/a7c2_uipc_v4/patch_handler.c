@@ -34,14 +34,20 @@
 #define PATCH_V4_ENT  6u
 #define PATCH_V4_MAX_PAYLOAD 2048u
 
-#define EXEC_START    0x00128000u
-#define EXEC_END      0x011D8000u
+#define EXEC_START    0x00128000u   /* code/header start (live header)      */
+#define EXEC_END      0x010C6B84u   /* + readonly-data: XN=0 after the flag  */
 #define SELF_START    0x00C63EA4u
-#define SELF_END      0x00C641A4u
-#define DATA_START    0x011DA000u
-#define DATA_END      0x01ACF674u
+/* 884-byte blob at SELF_START ends at 0x00C64218; the status page must sit
+ * after it.  0x00C64180 (the old value) is inside cp_patch_apply itself --
+ * the v4 branch entry -- so writing the status page there replaced live
+ * instructions.  Keep STATUS_VA >= SELF_START + PATCH_BYTES or the handler
+ * will clobber itself on the first frame. */
+#define PATCH_BYTES   884u
+#define SELF_END      0x00C64240u   /* status page (0x20) + guard */
+#define DATA_START    0x010C7000u   /* initialized-data start (live header)  */
+#define DATA_END      0x01B85F5Cu   /* runtime-memory end (live header)      */
 
-#define STATUS_VA     0x00C64180u
+#define STATUS_VA     0x00C64220u   /* SELF_START + PATCH_BYTES, 16-aligned */
 #define STATUS_MAGIC  0x50544348u /* 'PTCH' */
 
 enum {
@@ -60,10 +66,9 @@ static uint32_t classify_range(uint32_t addr, uint32_t size) {
     if (size == 0u)
         return PATCH_BAD_WIDTH;
     uint32_t end = addr + size;
-    uint32_t ex_end = EXEC_END;
     if (end >= addr &&
-        ((addr >= ex_end + 0x2000u && end <= DATA_END) ||
-         (addr >= EXEC_START && end <= ex_end &&
+        ((addr >= DATA_START && end <= DATA_END) ||
+         (addr >= EXEC_START && end <= EXEC_END &&
           (end <= SELF_START || addr >= SELF_END))))
         return PATCH_OK;
     return PATCH_BAD_TARGET;

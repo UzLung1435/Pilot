@@ -328,6 +328,11 @@ IDA 载入 RAW binary 要先 `ida_segment.rebase_program(0x108000, 0)`，Thumb �
 
 **（1）CP 写通道的三项前提（最高风险）**
 
+> **2026-11-30 更新**：三项均已在真机验证通过——形态 0（`0x4EC 0xD→0xF`）
+> 让 cave 页 `XN=0` 可执行、DACR 写通、跨页执行正常；状态页已移到
+> `0xC64220`，写通道 4/64/256/1024/2048 B 全部通过。当前实现与验证记录见
+> `Pilot/docs/A7C2-CP-PATCH-STATUS.md`。下面几段保留为历史状态。
+
 补丁代码（`patch/cp/a7c2_uipc_v4/`，`patch.bin` 868 B、`branch.bin` 4 B `b0 f3 cb b1`）
 已编译，spec 已生成，`build/cpapp-b.a7c2-patched.bin` 已产出（18,090,880 B，
 sha256 `332095f8…`）。但以下三项**没有证据**：

@@ -21,6 +21,6 @@ if readelf -d "$out" | grep -q '(NEEDED)'; then
     echo "unexpected dynamic dependency: $out" >&2
     exit 1
 fi
-strings -a "$out" | grep -q '/usr/lib/pilot_a7c2.so'
+strings -a "$out" | grep -q '/usr/lib/pilot.so'
 strings -a "$out" | grep -q 'A7C2PILOTFLASH'
 sha256sum "$out"
