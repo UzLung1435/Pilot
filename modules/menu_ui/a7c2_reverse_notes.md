@@ -1,5 +1,24 @@
 # Pilot MenuUI — ILCE-7CM2 (A7C II) 2.01 逆向笔记
 
+> **2026-12-01 更正（重要）**：本文件是 2026-11 月逐轮逆向的原始笔记，
+> 其中若干「结论」已被 IDA 复核推翻，**不要作为当前结论使用**。
+> 已知错误：
+> - 第十节附近「A7C II 没有 layout 数组 / 控件按名字创建」——错。
+>   `scr7001_1004_presenter` ctor `sub_1D1DFCC` 从 GOT `0x5BA3A08` /
+>   `0x5B541F0` 取两张 **12 项 × 0x34** layout 数组（`0x4034A30` /
+>   `0x4034788`，`+0x04` 为文本 RID，`+0x1C/+0x20` 固定 `0xB81/0x250E`），
+>   名字表 `0x4034CD8` 经 GOT `0x5B82BB8`。旧结论源于「按 A6700 的槽名找结构」。
+> - 第四节「没有当前组读取函数」——错，运行时全局 `0x7E68AA8` 等存在。
+> - 第十七节「无法新增自定义菜单条目」——只对**静态菜单表路线**成立；
+>   a7c2-re `custom-menu-direct-validation.json` 的运行时缓存路线已实测通过。
+> - 第十五节 `sub_1B765B0` 崩溃归属、以及各轮「已确认」的 category 偏移，
+>   请以 `A7C2_PORT_STATUS.md` 与 `verify_a7c2_offsets.py`（76 项）为准。
+>
+> 现行架构与点位：[`A7C2_PORT_STATUS.md`](A7C2_PORT_STATUS.md)、
+> [`a7c2_offsets.json`](a7c2_offsets.json)、[`offsets_a7c2.h`](offsets_a7c2.h)、
+> [`../../docs/MENU_UI_A7C2_REPORT.md`](../../docs/MENU_UI_A7C2_REPORT.md)。
+> 以下原文保留作考据。
+
 数据库：`D:\Code\Sony_Cam_Compare\appFw.so.i64`（root `appFw.so`，99,960,744B，imagebase 0，333,346 函数）。
 机型由 `oldProjects\FlashDir\backup1\state.json` 确认：`"model": "ILCE-7CM2", "version": "2.01"`。
 
