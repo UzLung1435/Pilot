@@ -1,0 +1,8 @@
+{
+  "cp_klog": true,
+  "ap_kmsg": true,
+  "ap_files": true,
+  "interval_ms": 2000,
+  "kmsg_max": 4194304,
+  "file_max": 2097152
+}
